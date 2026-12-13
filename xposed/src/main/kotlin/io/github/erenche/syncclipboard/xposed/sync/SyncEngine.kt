@@ -26,6 +26,7 @@ import io.github.erenche.syncclipboard.common.model.ServerConfig
 import io.github.erenche.syncclipboard.common.model.ServerType
 import io.github.erenche.syncclipboard.common.model.activeServer
 import io.github.erenche.syncclipboard.common.model.serverStorageKey
+import io.github.erenche.syncclipboard.common.util.ClipboardGroup
 import io.github.erenche.syncclipboard.common.util.HashUtils
 import io.github.erenche.syncclipboard.common.util.Logger
 import io.github.erenche.syncclipboard.common.util.VerificationCodeExtractor
@@ -862,6 +863,7 @@ class SyncEngine private constructor() {
 
     fun stop() {
         isRunning = false
+        clipGeneration.incrementAndGet()
         historyDeletes.update(null)
         isConnected = false
         isPollingActive = false
@@ -946,33 +948,40 @@ class SyncEngine private constructor() {
     private suspend fun extractFromClip(
         context: Context,
         clip: android.content.ClipData,
-        isStale: () -> Boolean = { false }
+        isStale: () -> Boolean
     ): ClipboardContent? {
         if (clip.itemCount == 0) return null
         val item = clip.getItemAt(0)
-        if (config.useRootNetworkModule && item.uri != null) {
-            val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
-            if (uris.any(ClipboardAttachments::isOwn)) return null
-            if (uris.size > 1) {
-                for (uri in uris) {
-                    if (!awaitUriReady(context, uri, isStale)) return null
-                }
-                return runCatching { ClipboardAttachments.createGroup(context, uris) }.getOrElse {
-                    Logger.warn(TAG, "Could not prepare the clipboard file group")
-                    null
-                }
-            }
-        }
-
-        // 优先处理 URI（图片/文件）
         val uri = item.uri
         if (uri != null) {
-            // 截图等场景：剪贴板先拿到 URI，文件要过几秒才发布。等发布后再读，否则读到 0 字节。
-            if (!awaitUriReady(context, uri, isStale)) return null
+            val uris = if (config.useRootNetworkModule) {
+                (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }.also {
+                    if (it.size > ClipboardGroup.MAX_ENTRIES || it.any(ClipboardAttachments::isOwn)) return null
+                }
+            } else listOf(uri)
+            // 截图可能先进入剪贴板，再由系统发布。整组就绪后才开始打包。
+            val ready = awaitClipUris(
+                uris, isStale, android.os.SystemClock::elapsedRealtime
+            ) { entry, remaining -> awaitUriReady(context, entry, isStale, remaining) }
+            if (!ready) return null
+            if (uris.size > 1) {
+                val group = runCatching { ClipboardAttachments.createGroup(context, uris) }.getOrElse {
+                    Logger.warn(TAG, "Could not prepare the clipboard file group")
+                    null
+                } ?: return null
+                if (isStale()) {
+                    group.fileUri?.let { java.io.File(it).delete() }
+                    return null
+                }
+                return group
+            }
             val isImage = isImageUri(context, clip.description, uri)
             val type = if (isImage) ClipboardContentType.Image else ClipboardContentType.File
-            val fileName = resolveClipFileName(context, clip.description, uri)
+            val fileName = ClipboardAttachments.displayName(
+                context, uri, "file_${System.currentTimeMillis()}", clip.description
+            )
             val fileSize = queryFileSize(context, uri)
+            if (isStale()) return null
 
             Logger.debug(TAG, "Extracted URI content: type=$type, name=$fileName, size=$fileSize")
 
@@ -1033,42 +1042,6 @@ class SyncEngine private constructor() {
         } catch (_: Exception) { null }
     }
 
-    /** 查询 provider 提供的真实文件名（OpenableColumns.DISPLAY_NAME） */
-    private fun queryDisplayName(context: Context, uri: android.net.Uri): String? {
-        return try {
-            context.contentResolver.query(
-                uri,
-                arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
-                null, null, null
-            )?.use { cursor ->
-                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
-            }
-        } catch (_: Exception) { null }
-    }
-
-    /**
-     * 剪贴板 URI 的文件名：优先 DISPLAY_NAME，其次 URI 最后一段（只取文件名部分），
-     * 缺扩展名时按 MIME 补上。
-     */
-    private fun resolveClipFileName(
-        context: Context,
-        desc: android.content.ClipDescription,
-        uri: android.net.Uri
-    ): String {
-        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
-            ?: (0 until desc.mimeTypeCount).map { desc.getMimeType(it) }
-                .firstOrNull { !it.contains('*') && it != android.content.ClipDescription.MIMETYPE_TEXT_URILIST }
-        val ext = mime?.let { android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
-        return ClipFileName.resolve(
-            displayName = queryDisplayName(context, uri),
-            lastPathSegment = uri.lastPathSegment,
-            extensionForMime = ext,
-            fallback = "file_${System.currentTimeMillis()}"
-        )
-    }
-
-    /** 等待剪贴板 URI 就绪的上限与轮询间隔 */
-    private val URI_READY_TIMEOUT_MS = 10_000L
     private val URI_READY_POLL_MS = 300L
 
     /**
@@ -1109,11 +1082,12 @@ class SyncEngine private constructor() {
     private suspend fun awaitUriReady(
         context: Context,
         uri: android.net.Uri,
-        isStale: () -> Boolean
+        isStale: () -> Boolean,
+        timeoutMs: Long
     ): Boolean {
+        val started = android.os.SystemClock.elapsedRealtime()
         if (isUriReady(context, uri)) return true
-        Logger.debug(TAG, "Clip URI not published yet, waiting up to ${URI_READY_TIMEOUT_MS}ms")
-        val started = System.currentTimeMillis()
+        Logger.debug(TAG, "Clip URI not published yet, waiting up to ${timeoutMs}ms")
         val signal = Channel<Unit>(Channel.CONFLATED)
         val observer = object : android.database.ContentObserver(null) {
             override fun onChange(selfChange: Boolean) {
@@ -1124,7 +1098,8 @@ class SyncEngine private constructor() {
             context.contentResolver.registerContentObserver(uri, false, observer)
         }.isSuccess
         try {
-            val ready: Boolean? = withTimeoutOrNull(URI_READY_TIMEOUT_MS) {
+            val remaining = timeoutMs - (android.os.SystemClock.elapsedRealtime() - started)
+            val ready: Boolean? = withTimeoutOrNull(remaining) {
                 var result: Boolean? = null
                 while (result == null) {
                     withTimeoutOrNull(URI_READY_POLL_MS) { signal.receive() }
@@ -1136,7 +1111,7 @@ class SyncEngine private constructor() {
                 }
                 result
             }
-            val waited = System.currentTimeMillis() - started
+            val waited = android.os.SystemClock.elapsedRealtime() - started
             return when (ready) {
                 true -> {
                     Logger.debug(TAG, "Clip URI ready after ${waited}ms")
@@ -1668,12 +1643,13 @@ class SyncEngine private constructor() {
                     notifyActionResult("upload", false, message)
                     return@launch
                 }
+                val generation = clipGeneration.get()
                 val clipData = cm.primaryClip ?: run {
                     message = "Empty clipboard"
                     notifyActionResult("upload", false, message)
                     return@launch
                 }
-                val content = extractFromClip(context, clipData) ?: run {
+                val content = extractFromClip(context, clipData) { clipGeneration.get() != generation } ?: run {
                     message = "No content"
                     notifyActionResult("upload", false, message)
                     return@launch
