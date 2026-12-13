@@ -1,5 +1,7 @@
 package io.github.erenche.syncclipboard.xposed.sync
 
+import io.github.erenche.syncclipboard.common.util.ClipboardGroup
+
 /**
  * 剪贴板 URI 的文件名解析（纯函数，便于单元测试）。
  *
@@ -28,7 +30,10 @@ internal object ClipFileName {
         fallback: String
     ): String {
         val base = sanitize(displayName) ?: sanitize(lastPathSegment) ?: fallback
-        return withExtension(base, extensionForMime)
+        val name = withExtension(base, extensionForMime)
+        // 补扩展名后再按 UTF-8 字节数检查，单文件和 ZIP 条目沿用相同限制。
+        return name.takeIf { ClipboardGroup.validName(it) && '/' !in it && it.toByteArray().size <= 255 }
+            ?: withExtension(fallback, extensionForMime)
     }
 
     /** 去掉目录部分与非法字符；结果为空或只剩 `.`/`..` 时返回 null。 */

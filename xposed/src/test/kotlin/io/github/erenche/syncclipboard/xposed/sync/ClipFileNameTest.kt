@@ -31,6 +31,12 @@ class ClipFileNameTest {
         assertEquals("photo.png", ClipFileName.resolve("photo.png", null, "jpg", "file_1"))
     }
 
+    @Test fun byteLimitIncludesMimeExtension() {
+        val boundary = "图".repeat(83) + "12"
+        assertEquals("$boundary.png", ClipFileName.resolve(boundary, null, "png", "file-1"))
+        assertEquals("file-1.png", ClipFileName.resolve(boundary + "3", null, "png", "file-1"))
+    }
+
     @Test fun fallbackUsedWhenNothingUsable() {
         assertEquals("file_1.png", ClipFileName.resolve(" ", "..", "png", "file_1"))
         assertEquals("file_1", ClipFileName.resolve(null, null, null, "file_1"))
