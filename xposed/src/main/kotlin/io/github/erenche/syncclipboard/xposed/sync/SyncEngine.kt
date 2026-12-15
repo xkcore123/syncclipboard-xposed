@@ -40,6 +40,8 @@ import io.github.erenche.syncclipboard.xposed.api.SyncClipboardApi
 import io.github.erenche.syncclipboard.xposed.BuildConfig
 import io.github.erenche.syncclipboard.xposed.history.EngineStorage
 import io.github.erenche.syncclipboard.xposed.history.HistoryService
+import io.github.erenche.syncclipboard.xposed.history.archiveFile
+import io.github.erenche.syncclipboard.xposed.history.checkAttachmentSize
 import io.github.erenche.syncclipboard.xposed.history.db.AppDatabase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -846,6 +848,7 @@ class SyncEngine private constructor() {
     private val clipGeneration = java.util.concurrent.atomic.AtomicLong(0)
 
     private val clipChangedListener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
+        val timing = ClipTiming(android.os.SystemClock::elapsedRealtime)
         val ctx = appContext ?: return@OnPrimaryClipChangedListener
         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
             as? android.content.ClipboardManager ?: return@OnPrimaryClipChangedListener
@@ -855,9 +858,10 @@ class SyncEngine private constructor() {
         val clip = cm.primaryClip ?: return@OnPrimaryClipChangedListener
         val serverKey = config.serverStorageKey()
         scope.launch {
-            val content = extractFromClip(ctx, clip) { clipGeneration.get() != generation }
+            val stale = { clipGeneration.get() != generation }
+            val content = extractFromClip(ctx, clip, timing, stale)
                 ?: return@launch
-            onLocalClipboardChanged(content, serverKey = serverKey)
+            handleLocalClip(content, false, serverKey, timing, stale)
         }
     }
 
@@ -948,6 +952,7 @@ class SyncEngine private constructor() {
     private suspend fun extractFromClip(
         context: Context,
         clip: android.content.ClipData,
+        timing: ClipTiming,
         isStale: () -> Boolean
     ): ClipboardContent? {
         if (clip.itemCount == 0) return null
@@ -960,28 +965,45 @@ class SyncEngine private constructor() {
                 }
             } else listOf(uri)
             // 截图可能先进入剪贴板，再由系统发布。整组就绪后才开始打包。
+            timing.startWait()
+            val images = mutableSetOf<android.net.Uri>()
+            val sizes = mutableMapOf<android.net.Uri, Long?>()
             val ready = awaitClipUris(
                 uris, isStale, android.os.SystemClock::elapsedRealtime
-            ) { entry, remaining -> awaitUriReady(context, entry, isStale, remaining) }
-            if (!ready) return null
+            ) { entry, remaining ->
+                val started = android.os.SystemClock.elapsedRealtime()
+                val image = isImageUri(context, clip.description.takeIf { uris.size == 1 }, entry)
+                if (image) images.add(entry)
+                val budget = remaining - (android.os.SystemClock.elapsedRealtime() - started)
+                budget > 0 && !isStale() && awaitUriReady(context, entry, isStale, budget, image) { sizes[entry] = it }
+            }
+            timing.endWait()
+            if (!ready) {
+                Logger.info(TAG, timing.report(if (isStale()) "stale" else "not-ready"))
+                return null
+            }
             if (uris.size > 1) {
-                val group = runCatching { ClipboardAttachments.createGroup(context, uris) }.getOrElse {
-                    Logger.warn(TAG, "Could not prepare the clipboard file group")
+                val group = runCatching { ClipboardAttachments.createGroup(context, uris, sizes, images) }.getOrElse {
+                    Logger.warn(TAG, timing.report("group-failed"))
                     null
                 } ?: return null
                 if (isStale()) {
                     group.fileUri?.let { java.io.File(it).delete() }
+                    Logger.info(TAG, timing.report("stale"))
                     return null
                 }
                 return group
             }
-            val isImage = isImageUri(context, clip.description, uri)
-            val type = if (isImage) ClipboardContentType.Image else ClipboardContentType.File
             val fileName = ClipboardAttachments.displayName(
                 context, uri, "file_${System.currentTimeMillis()}", clip.description
             )
-            val fileSize = queryFileSize(context, uri)
-            if (isStale()) return null
+            val isImage = uri in images || ClipFileName.isImage(fileName)
+            val type = if (isImage) ClipboardContentType.Image else ClipboardContentType.File
+            val fileSize = sizes[uri]
+            if (isStale()) {
+                Logger.info(TAG, timing.report("stale"))
+                return null
+            }
 
             Logger.debug(TAG, "Extracted URI content: type=$type, name=$fileName, size=$fileSize")
 
@@ -1012,21 +1034,18 @@ class SyncEngine private constructor() {
     /** 判断 URI 是否为图片 */
     private fun isImageUri(
         context: Context,
-        desc: android.content.ClipDescription,
+        desc: android.content.ClipDescription?,
         uri: android.net.Uri
     ): Boolean {
         // 1. 通过 ClipDescription 的 MIME 类型判断
-        if (desc.hasMimeType("image/*")) return true
+        if (desc?.hasMimeType("image/*") == true) return true
         // 2. 通过 ContentResolver 查询实际 MIME 类型
         try {
             val mime = context.contentResolver.getType(uri)
             if (mime != null && mime.startsWith("image/")) return true
         } catch (_: Exception) {}
         // 3. 通过文件扩展名判断
-        val path = uri.lastPathSegment ?: return false
-        val lower = path.lowercase()
-        return lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
-               lower.endsWith(".gif") || lower.endsWith(".webp") || lower.endsWith(".bmp")
+        return ClipFileName.isImage(uri.lastPathSegment)
     }
 
     /** 查询 URI 指向文件的大小（字节） */
@@ -1044,12 +1063,10 @@ class SyncEngine private constructor() {
 
     private val URI_READY_POLL_MS = 300L
 
-    /**
-     * URI 指向的文件是否已可读。只有明确证据（MediaStore 待发布/查不到，或大小为 0）才判为未就绪，
-     * 查询失败或大小未知按就绪处理，保持原有行为。
-     */
-    private fun isUriReady(context: Context, uri: android.net.Uri): Boolean {
-        if (uri.authority == android.provider.MediaStore.AUTHORITY) {
+    /** 保留就绪时查询到的大小，避免再次查询失败时丢掉完整性检查。 */
+    private fun isUriReady(context: Context, uri: android.net.Uri, image: Boolean, onSize: (Long?) -> Unit): Boolean {
+        // 系统照片选择器只提供 OpenableColumns，不支持 IS_PENDING。
+        if (uri.authority == android.provider.MediaStore.AUTHORITY && uri.pathSegments.firstOrNull() != "picker") {
             return try {
                 context.contentResolver.query(
                     uri,
@@ -1061,20 +1078,23 @@ class SyncEngine private constructor() {
                 )?.use { cursor ->
                     // 待发布的条目对非所有者可能完全不可见
                     if (!cursor.moveToFirst()) return@use false
-                    val pending = !cursor.isNull(0) && cursor.getInt(0) != 0
+                    val pending = if (cursor.isNull(0)) null else cursor.getInt(0) != 0
                     val size = if (cursor.isNull(1)) null else cursor.getLong(1)
-                    !pending && size != 0L
-                } ?: true
-            } catch (_: Exception) { true }
+                    onSize(size)
+                    clipReady(true, pending, size, image)
+                } ?: false
+            } catch (_: Exception) { false }
         }
-        return queryFileSize(context, uri) != 0L
+        val size = queryFileSize(context, uri)
+        onSize(size)
+        return clipReady(false, null, size, image)
     }
 
     /**
      * 等待剪贴板 URI 就绪后再读取。
      *
      * HyperOS 截图（含 HyperCeiler「截图自动写入剪贴板」）会先把 MediaStore 条目放进剪贴板，
-     * 此时条目仍是待发布状态、大小为 0，约 3.5 秒后截图程序才发布文件。
+     * 此时条目可能仍是待发布状态、大小为 0，发布耗时取决于系统。
      * 这里监听该 URI 的变化通知，发布后立即返回；另以短间隔轮询兜底（通知可能落在别名 URI 上）。
      *
      * @return true 继续处理；false 放弃（剪贴板已变化，或 MediaStore 条目超时仍未发布）
@@ -1083,10 +1103,12 @@ class SyncEngine private constructor() {
         context: Context,
         uri: android.net.Uri,
         isStale: () -> Boolean,
-        timeoutMs: Long
+        timeoutMs: Long,
+        image: Boolean,
+        onSize: (Long?) -> Unit
     ): Boolean {
         val started = android.os.SystemClock.elapsedRealtime()
-        if (isUriReady(context, uri)) return true
+        if (isUriReady(context, uri, image, onSize)) return true
         Logger.debug(TAG, "Clip URI not published yet, waiting up to ${timeoutMs}ms")
         val signal = Channel<Unit>(Channel.CONFLATED)
         val observer = object : android.database.ContentObserver(null) {
@@ -1098,6 +1120,8 @@ class SyncEngine private constructor() {
             context.contentResolver.registerContentObserver(uri, false, observer)
         }.isSuccess
         try {
+            // 覆盖首次查询和注册观察者之间已经发布的情况。
+            if (registered) signal.trySend(Unit)
             val remaining = timeoutMs - (android.os.SystemClock.elapsedRealtime() - started)
             val ready: Boolean? = withTimeoutOrNull(remaining) {
                 var result: Boolean? = null
@@ -1105,7 +1129,7 @@ class SyncEngine private constructor() {
                     withTimeoutOrNull(URI_READY_POLL_MS) { signal.receive() }
                     result = when {
                         isStale() -> false
-                        isUriReady(context, uri) -> true
+                        isUriReady(context, uri, image, onSize) -> true
                         else -> null
                     }
                 }
@@ -1122,11 +1146,8 @@ class SyncEngine private constructor() {
                     false
                 }
                 null -> {
-                    // MediaStore 条目超时仍未发布：读到的只会是空数据，放弃；其他 provider 保持原行为继续
-                    val isMedia = uri.authority == android.provider.MediaStore.AUTHORITY
-                    val action = if (isMedia) "skipping" else "continuing anyway"
-                    Logger.warn(TAG, "Clip URI still not ready after ${waited}ms, $action")
-                    !isMedia
+                    Logger.warn(TAG, "Clip URI still not ready after ${waited}ms, skipping")
+                    false
                 }
             }
         } finally {
@@ -1145,53 +1166,88 @@ class SyncEngine private constructor() {
     fun onLocalClipboardChanged(
         content: ClipboardContent, force: Boolean = false, serverKey: String = config.serverStorageKey()
     ) {
-        // 仅在已初始化的进程（SystemUI）中处理，App 进程的未初始化实例直接跳过
         if (appContext == null) return
+        scope.launch { handleLocalClip(content, force, serverKey, null, { false }) }
+    }
 
-        // 文本用内容 hash 去重；图片/文件用 fileUri 去重（text 为空，无法区分不同文件）
-        val hash = content.profileHash
-            ?: if (content.hasData && content.fileUri != null) HashUtils.sha256(content.fileUri!!)
-            else HashUtils.sha256(content.text)
+    private fun prepareLocalContent(content: ClipboardContent, serverKey: String, stale: () -> Boolean): ClipboardContent {
+        val history = checkNotNull(getHistoryService(serverKey)).addLocalContent(content, stale)
+        if (!content.hasData) return content
+        checkNotNull(history)
+        return content.copy(fileUri = checkNotNull(history.fileUri), profileHash = history.profileHash, fileSize = history.size)
+    }
 
-        synchronized(localDedupLock) {
+    private suspend fun handleLocalClip(
+        content: ClipboardContent, force: Boolean, serverKey: String, timing: ClipTiming?,
+        stale: () -> Boolean, manual: Boolean = false
+    ): Boolean {
+        val ctx = appContext
+        var hash = if (content.hasData) null else UploadQueue.contentKey(content)
+        var result = "prepare-failed"
+        var reserved = false
+        var completed = false
+        fun reserve(): Boolean = synchronized(localDedupLock) {
+            if (stale()) return@synchronized false
             if (serverKey == config.serverStorageKey()) {
                 if (!force && hash.equals(lastLocalHash, ignoreCase = true)) {
-                    if (content.type == ClipboardContentType.Group) content.fileUri?.let { java.io.File(it).delete() }
-                    return
+                    result = "duplicate"
+                    return@synchronized false
                 }
                 lastLocalHash = hash
+                reserved = true
             }
+            true
         }
-
-        scope.launch {
-            try {
-                Logger.debug(TAG, "Local clipboard changed: type=${content.type}, hash=${hash.take(12)}, textLength=${content.text.length}, hasData=${content.hasData}")
-                val history = getHistoryService(serverKey)?.addLocalContent(content)
-                notifyContentChanged()
-                val archived = history?.fileUri?.takeIf { java.io.File(it).isFile }
-                val temporaryGroup = content.type == ClipboardContentType.Group && content.fileUri != null
-                var keepGroup = false
-                try {
-                    if (config.enableAutoSync && config.enableBackgroundUpload) {
-                        val pending = if (config.useRootNetworkModule && content.hasData && archived != null) {
-                            content.copy(fileUri = archived, profileHash = history.profileHash)
-                        } else {
-                            content
-                        }
-                        if (!uploadContent(pending, serverKey = serverKey, background = true)) {
-                            appContext?.let { ctx ->
-                                UploadQueue.enqueue(ctx, serverKey, pending)
-                                keepGroup = temporaryGroup && archived == null
-                                flushUploadQueue(ctx)
-                            }
-                        }
-                    }
-                } finally {
-                    if (temporaryGroup && !keepGroup) content.fileUri?.let { java.io.File(it).delete() }
-                }
-            } catch (e: Exception) {
-                Logger.error(TAG, "Error handling local clipboard change")
+        try {
+            if (ctx == null || stale()) return false
+            // 文本先抑制写回回声。附件等快照完整后再去重，避免旧任务阻挡同一 URI 的新通知。
+            if (!content.hasData && !reserve()) return false
+            val job = currentCoroutineContext()
+            val pending = prepareLocalContent(content, serverKey) { stale() || !job.isActive }
+            job.ensureActive()
+            if (content.hasData) {
+                hash = UploadQueue.contentKey(pending)
+                if (!reserve()) return false
             }
+            notifyContentChanged()
+            if (stale()) return false
+            timing?.endPreparation()
+            if (!manual && (!config.enableAutoSync || !config.enableBackgroundUpload)) {
+                result = "local-only"
+                completed = true
+                return false
+            }
+            result = "failed"
+            val queuedInRoot = !manual && sessionFor(serverKey)?.client is RootClipboardClient
+            val ok = uploadContent(pending, serverKey = serverKey, background = !manual)
+            if (ok) {
+                result = if (queuedInRoot) "root-queued" else "uploaded"
+                completed = true
+            } else if (!manual) {
+                UploadQueue.enqueue(ctx, serverKey, pending)
+                result = "retry-queued"
+                completed = true
+                flushUploadQueue(ctx)
+            }
+            return ok
+        } catch (e: CancellationException) {
+            result = "cancelled"
+            throw e
+        } catch (e: Exception) {
+            Logger.warn(TAG, "Local upload failed: ${SafeDiagnostics.failure(e)}")
+            return false
+        } finally {
+            if (reserved && !completed) synchronized(localDedupLock) {
+                if (serverKey == config.serverStorageKey() && lastLocalHash == hash) lastLocalHash = null
+            }
+            if (content.type == ClipboardContentType.Group) {
+                val source = content.fileUri?.let { java.io.File(it) }
+                if (source != null && ctx != null && source.parentFile == EngineStorage.uploadTempDir(ctx) &&
+                    source.name.startsWith("clipboard-group-")) {
+                    source.delete()
+                }
+            }
+            if (content.hasData && timing != null) Logger.info(TAG, timing.report(if (!completed && stale()) "stale" else result))
         }
     }
 
@@ -1302,9 +1358,7 @@ class SyncEngine private constructor() {
                     cached.type != ClipboardContentType.Text && cachedPath != null &&
                     cachedPath == lastRemoteFilePath && cached == lastRemoteProfile && client === apiClient) {
                     val context = checkNotNull(appContext)
-                    val directory = rootDownloadDir(EngineStorage.downloadsDir(context, config.serverStorageKey()), cached)
-                    val file = EngineStorage.resolveDownloadFile(directory, checkNotNull(cached.dataName))
-                    if (file.isFile && file.path == cachedPath) publishAttachment(context, file, cached, client)
+                    currentAttachment(context, cached, cachedPath)?.let { publishAttachment(context, it, cached, client) }
                 }
                 // 历史同步改为手动触发（FORCE_SYNC_HISTORY），不在 forceSync 中执行
                 if (success) {
@@ -1604,6 +1658,9 @@ class SyncEngine private constructor() {
                     Logger.warn(TAG, "syncHistory: history data file missing for ${item.profileHash}")
                     return PostOutcome.FAILED
                 }
+                if (item.type == ClipboardContentType.Image || item.type == ClipboardContentType.File) {
+                    checkAttachmentSize(dataFile.length(), item.size, item.type == ClipboardContentType.Image)
+                }
             }
             val dto = hs.toDto(item)
             val result = client.uploadHistoryRecord(dto, filePath)
@@ -1627,6 +1684,7 @@ class SyncEngine private constructor() {
     )
 
     fun forceUpload() {
+        val timing = ClipTiming(android.os.SystemClock::elapsedRealtime)
         val serverKey = config.serverStorageKey()
         scope.launch {
             var success = false
@@ -1649,26 +1707,21 @@ class SyncEngine private constructor() {
                     notifyActionResult("upload", false, message)
                     return@launch
                 }
-                val content = extractFromClip(context, clipData) { clipGeneration.get() != generation } ?: run {
+                val stale = { clipGeneration.get() != generation }
+                val content = extractFromClip(context, clipData, timing, stale) ?: run {
                     message = "No content"
                     notifyActionResult("upload", false, message)
                     return@launch
                 }
                 // 手动上传绕过 autoSync/bgUpload 开关，直接上传
-                val hash = content.profileHash ?: HashUtils.sha256(content.text)
-                lastLocalHash = hash
-                getHistoryService(serverKey)?.addLocalContent(content)
-                notifyContentChanged()
-                try {
-                    success = uploadContent(content, serverKey = serverKey)
-                } finally {
-                    if (content.type == ClipboardContentType.Group) content.fileUri?.let { java.io.File(it).delete() }
-                }
+                success = handleLocalClip(content, true, serverKey, timing, stale, manual = true)
                 // 历史同步改为手动触发，上传后不再自动 syncHistory
                 message = if (success) "Upload OK" else "Upload failed"
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Logger.error(TAG, "Force upload failed")
-                message = "Upload error: ${e.message}"
+                message = "Upload error: ${SafeDiagnostics.failure(e)}"
             }
             notifyActionResult("upload", success, message)
         }
@@ -1899,15 +1952,6 @@ class SyncEngine private constructor() {
             try {
                 val ctx = appContext ?: return@launch
                 val type = if (isImage) ClipboardContentType.Image else ClipboardContentType.File
-                // 按与 App 上传时相同的规则计算 hash（分块流式）
-                val hash = try {
-                    val input = ctx.contentResolver.openInputStream(android.net.Uri.parse(fileUri))
-                    if (input != null) HashUtils.computeFileHash(fileName, input)
-                    else HashUtils.sha256(fileName)
-                } catch (e: Exception) {
-                    Logger.warn(TAG, "registerUploadedContent: hash fallback: ${io.github.erenche.syncclipboard.common.util.SafeDiagnostics.failure(e)}")
-                    HashUtils.sha256(fileName)
-                }
                 val content = ClipboardContent(
                     type = type,
                     text = fileName,
@@ -1915,11 +1959,10 @@ class SyncEngine private constructor() {
                     fileName = fileName,
                     fileSize = if (fileSize > 0) fileSize else null,
                     hasData = true,
-                    profileHash = hash,
                     timestamp = System.currentTimeMillis()
                 )
-                getHistoryService(serverKey)?.addLocalContent(content)
-                getHistoryService(serverKey)?.enforceDiskLimit()
+                val archived = prepareLocalContent(content, serverKey) { false }
+                val hash = checkNotNull(archived.profileHash)
                 if (serverKey != config.serverStorageKey()) return@launch
                 uploadedAt = System.currentTimeMillis()
                 lastPublishedHash = hash
@@ -1931,9 +1974,11 @@ class SyncEngine private constructor() {
                     text = fileName,
                     hasData = true,
                     dataName = fileName,
-                    size = if (fileSize > 0) fileSize else null
+                    size = archived.fileSize
                 )
                 Prefs.saveLastRemoteProfile(ctx, lastRemoteProfile)
+                lastRemoteFilePath = archived.fileUri
+                Prefs.saveLastRemoteFilePath(ctx, lastRemoteFilePath)
                 notifyContentChanged()
                 Logger.info(TAG, "registerUploadedContent: hash=${hash.take(12)}, name=$fileName")
             } catch (e: Exception) {
@@ -2094,7 +2139,7 @@ class SyncEngine private constructor() {
             // 内容未变化：通知 app 停止转圈
             // 补救：内容有数据但 lastRemoteFilePath 为空（重启/下载缺失/失败）时
             // 先尝试按路径规则重建（文件可能仍在），重建不了则重新下载
-            if (config.useRootNetworkModule && profile.hasData && lastRemoteFilePath?.let { !java.io.File(it).isFile } == true) {
+            if (profile.hasData && lastRemoteFilePath?.let { !java.io.File(it).isFile } == true) {
                 lastRemoteFilePath = null
             }
             if (profile.hasData && lastRemoteFilePath.isNullOrBlank() &&
@@ -2199,20 +2244,36 @@ class SyncEngine private constructor() {
                     if (config.useRootNetworkModule && !config.enableBackgroundUpload) break
                     val item = UploadQueue.peek(context, serverKey) ?: break
                     val key = UploadQueue.contentKey(item.content)
-                    val ok = uploadContent(item.content, serverKey = serverKey, background = true)
+                    var pending = item.content
+                    val ok = try {
+                        // 旧队列可能仅有 URI。能打开时将快照留给下一次网络重试。
+                        if (pending.hasData && pending.fileUri?.startsWith("content://") == true) {
+                            pending = prepareLocalContent(pending, serverKey) { !isActive }
+                        }
+                        ensureActive()
+                        uploadContent(pending, serverKey = serverKey, background = true)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Logger.warn(TAG, "Upload queue preparation failed: ${SafeDiagnostics.failure(e)}")
+                        false
+                    }
                     if (ok) {
                         UploadQueue.remove(context, serverKey, key)
                     } else {
                         // 单条失败：记录重试次数，超过上限丢弃（防止死循环堆积）
-                        UploadQueue.markRetry(context, serverKey, key)
                         Logger.warn(TAG, "Upload queue flush failed (retry=${item.retryCount + 1}, key=${key.take(12)}, textLength=${item.content.text.length})")
                         if (item.retryCount >= MAX_UPLOAD_RETRY) {
                             Logger.warn(TAG, "Upload queue: dropping item after $MAX_UPLOAD_RETRY retries")
                             UploadQueue.remove(context, serverKey, key)
+                        } else {
+                            UploadQueue.markRetry(context, serverKey, key, pending)
                         }
                         break
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Logger.warn(TAG, "Upload queue flush error: ${io.github.erenche.syncclipboard.common.util.SafeDiagnostics.failure(e)}")
             } finally {
@@ -2240,63 +2301,45 @@ class SyncEngine private constructor() {
             return false
         }
 
-        var rootUploadTemporary: java.io.File? = null
         try {
-            // 如果 fileUri 是 content:// URI，先复制到临时文件（putFile 需要文件路径）
-            val fileUri = content.fileUri
-            val uploadContent = if (content.hasData && fileUri != null &&
-                fileUri.startsWith("content://")) {
-                val context = appContext ?: return false
-                val root = client is RootClipboardClient
-                val tempFile = copyUriToTempFile(context, fileUri, content.fileName, root)
-                if (tempFile != null) {
-                    if (root) rootUploadTemporary = tempFile
-                    content.copy(fileUri = tempFile.absolutePath)
-                } else {
-                    if (client is RootClipboardClient) return false
-                    Logger.warn(TAG, "Failed to copy URI to temp file, uploading as text")
-                    content.copy(hasData = false)
-                }
-            } else {
-                content
-            }
-
             if (background && client is RootClipboardClient) {
-                client.enqueueContent(uploadContent, serverKey)
+                client.enqueueContent(content, serverKey)
                 Logger.info(TAG, "Upload queued in Root")
                 return true
             }
-            client.putContent(uploadContent, onProgress)
+            val hash = content.profileHash ?: HashUtils.computeContentHash(content)
+            client.putContent(content, onProgress)
             check(client === apiClient && serverKey == config.serverStorageKey()) { "Server changed during upload" }
             uploadedAt = System.currentTimeMillis()
             // 设置 lastRemoteHash，防止轮询循环立即下载刚上传的内容
-            // 使用 uploadContent（已将 content:// 转为本地路径）保证文件 hash 可读
-            lastRemoteHash = uploadContent.profileHash ?: HashUtils.computeContentHash(uploadContent)
+            lastRemoteHash = hash
             lastPublishedHash = lastRemoteHash
             appContext?.let { Prefs.saveLastRemoteHash(it, lastRemoteHash) }
             // 上传成功说明网络可用：顺带重放失败队列
             appContext?.let { flushUploadQueue(it) }
             // 更新缓存，使 app 端能立即显示刚上传的内容
             lastRemoteProfile = ProfileDto(
-                type = uploadContent.type,
+                type = content.type,
                 hash = lastRemoteHash,
-                text = uploadContent.text,
-                hasData = uploadContent.hasData,
-                dataName = uploadContent.fileName,
-                size = uploadContent.fileSize
+                text = content.text,
+                hasData = content.hasData,
+                dataName = content.fileName,
+                size = content.fileSize
             )
             appContext?.let { Prefs.saveLastRemoteProfile(it, lastRemoteProfile) }
-            lastRemoteFilePath = uploadContent.fileUri?.takeIf { it.startsWith("/") && rootUploadTemporary == null }
+            lastRemoteFilePath = content.fileUri?.takeIf { it.startsWith("/") }
+            appContext?.let { Prefs.saveLastRemoteFilePath(it, lastRemoteFilePath) }
+            if (content.hasData) notifyContentChanged()
             Logger.info(TAG, "Content uploaded successfully")
             return true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: RootNetworkException) {
             Logger.warn(TAG, "Root clipboard upload failed", e)
             return false
         } catch (e: Exception) {
             Logger.error(TAG, "Upload failed")
             return false
-        } finally {
-            rootUploadTemporary?.delete()
         }
     }
 
@@ -2312,35 +2355,19 @@ class SyncEngine private constructor() {
         } catch (_: Exception) {}
     }
 
-    /** 将 content:// URI 复制到临时文件，返回临时 File */
-    private fun copyUriToTempFile(
-        context: Context,
-        uriString: String,
-        fileName: String?,
-        unique: Boolean
-    ): java.io.File? {
-        return try {
-            val uri = android.net.Uri.parse(uriString)
-            val directory = EngineStorage.uploadTempDir(context)
-            directory.mkdirs()
-            val tempFile = if (unique) {
-                java.io.File.createTempFile("upload-", ".part", directory)
-            } else {
-                java.io.File(directory, fileName ?: "temp_${System.currentTimeMillis()}")
-            }
-            try {
-                val source = context.contentResolver.openInputStream(uri) ?: throw java.io.IOException("Clipboard URI unavailable")
-                source.use { input -> tempFile.outputStream().use { output -> input.copyTo(output) } }
-            } catch (e: Exception) {
-                tempFile.delete()
-                throw e
-            }
-            Logger.debug(TAG, "Copied URI to temp file: $uriString -> ${tempFile.absolutePath}")
-            tempFile
-        } catch (e: Exception) {
-            Logger.error(TAG, "Failed to copy URI to temp file: $uriString")
-            null
+    /** 只允许当前服务器的匹配归档或下载文件，不能按同名文件猜测。 */
+    private fun currentAttachment(context: Context, profile: ProfileDto, path: String?): java.io.File? {
+        val name = profile.dataName ?: return null
+        if (path == null || !profile.hasData) return null
+        val key = config.serverStorageKey()
+        val hash = profile.hash
+        if (!hash.isNullOrBlank()) {
+            val archive = archiveFile(EngineStorage.historyDir(context, key), hash.lowercase(), name)
+            if (archive.path == path) return archive.takeIf { it.isFile }
         }
+        val downloads = EngineStorage.downloadsDir(context, key)
+        val directory = if (config.useRootNetworkModule) rootDownloadDir(downloads, profile) else downloads
+        return EngineStorage.resolveDownloadFile(directory, name).takeIf { it.path == path && it.isFile }
     }
 
     private fun publishAttachment(context: Context, file: java.io.File, profile: ProfileDto, client: RootClipboardClient) {
@@ -3017,21 +3044,14 @@ class SyncEngine private constructor() {
                 try {
                     val ctx = appContext
                     if (ctx != null) {
-                        val downloads = EngineStorage.downloadsDir(ctx, config.serverStorageKey())
-                        val root = config.useRootNetworkModule
                         val profile = lastRemoteProfile
-                        val dir = if (root) {
-                            if (profile == null || !profile.hasData || profile.dataName != fileName ||
-                                (requestedHash != null && !requestedHash.equals(profile.hash, true))) {
-                                reply(Bundle.EMPTY)
-                                return@onQuery
-                            }
-                            rootDownloadDir(downloads, profile)
-                        } else {
-                            downloads
+                        if (profile == null || profile.dataName != fileName ||
+                            (requestedHash != null && !requestedHash.equals(profile.hash, true))) {
+                            reply(Bundle.EMPTY)
+                            return@onQuery
                         }
-                        val file = EngineStorage.resolveDownloadFile(dir, fileName)
-                        if (file.isFile && (if (root) lastRemoteFilePath == file.path else file.length() > 0)) {
+                        val file = currentAttachment(ctx, profile, lastRemoteFilePath)
+                        if (file != null) {
                             pfd = android.os.ParcelFileDescriptor.open(
                                 file, android.os.ParcelFileDescriptor.MODE_READ_ONLY
                             )

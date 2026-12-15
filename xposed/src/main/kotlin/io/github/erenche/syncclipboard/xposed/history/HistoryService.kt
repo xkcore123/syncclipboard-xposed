@@ -10,6 +10,7 @@ import io.github.erenche.syncclipboard.common.util.HashUtils
 import io.github.erenche.syncclipboard.common.util.Logger
 import io.github.erenche.syncclipboard.xposed.history.db.AppDatabase
 import io.github.erenche.syncclipboard.xposed.history.db.HistoryItemEntity
+import io.github.erenche.syncclipboard.xposed.sync.UploadQueue
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.io.File
@@ -45,6 +46,7 @@ class HistoryService(context: Context, val serverKey: String) {
     private var lastDiskLimitCheck = 0L
 
     private val historyDir = EngineStorage.historyDir(context, serverKey).apply { if (!exists()) mkdirs() }
+    private val attachments = AttachmentStore(historyDir)
 
     private val db = AppDatabase.getInstance(ctx, serverKey)
     private val dao = db.historyItemDao()
@@ -92,8 +94,15 @@ class HistoryService(context: Context, val serverKey: String) {
      * 本地剪贴板变化时调用。
      * syncStatus = LocalOnly，如有文件复制到持久化历史目录。
      */
-    fun addLocalContent(content: ClipboardContent): HistoryItem? {
-        val hash = (content.profileHash ?: computeHashForContent(content)).lowercase()
+    fun addLocalContent(content: ClipboardContent, isStale: () -> Boolean = { false }): HistoryItem? {
+        val stored = if (content.hasData) {
+            val source = requireNotNull(content.fileUri)
+            attachments.archive(content, isStale) {
+                if (source.startsWith("content://")) ctx.contentResolver.openInputStream(android.net.Uri.parse(source))
+                else File(source).inputStream()
+            }
+        } else content
+        val hash = (stored.profileHash ?: HashUtils.computeContentHash(stored)).lowercase()
         Logger.info(TAG, "addLocalContent: type=${content.type}, hash=${hash.take(12)}, textLength=${content.text.length}, hasData=${content.hasData}")
         db.runInTransaction {
             val existing = dao.getByProfileHash(hash)?.toModel()
@@ -106,7 +115,8 @@ class HistoryService(context: Context, val serverKey: String) {
                     text = content.text,
                     hasData = content.hasData,
                     dataName = content.fileName,
-                    size = content.fileSize,
+                    size = stored.fileSize,
+                    fileUri = stored.fileUri,
                     timestamp = content.timestamp,
                     syncStatus = HistorySyncStatus.LocalOnly,
                     lastModified = now,
@@ -114,12 +124,6 @@ class HistoryService(context: Context, val serverKey: String) {
                     isDeleted = false
                 )))
             } else {
-                // 新增：如有文件，复制到持久化目录
-                var fileUri: String? = null
-                val srcUri = content.fileUri
-                if (content.hasData && srcUri != null) {
-                    fileUri = copyToHistoryDir(srcUri, content.fileName, hash)
-                }
                 dao.upsert(HistoryItemEntity.from(HistoryItem(
                     id = UUID.randomUUID().toString(),
                     type = content.type,
@@ -127,15 +131,14 @@ class HistoryService(context: Context, val serverKey: String) {
                     profileHash = hash,
                     hasData = content.hasData,
                     dataName = content.fileName,
-                    size = content.fileSize,
+                    size = stored.fileSize,
                     timestamp = content.timestamp,
                     syncStatus = HistorySyncStatus.LocalOnly,
-                    fileUri = fileUri
+                    fileUri = stored.fileUri
                 )))
                 trimIfNeeded()
-                // 仅新增了文件才需要检查磁盘配额（文本不占历史目录）
-                if (fileUri != null) enforceDiskLimit()
             }
+            if (stored.hasData) enforceDiskLimit(stored.fileUri)
         }
         return if (content.hasData) dao.getByProfileHash(hash)?.toModel() else null
     }
@@ -155,7 +158,7 @@ class HistoryService(context: Context, val serverKey: String) {
             if (existing != null && !existing.isDeleted) {
                 // 已存在：已有本地归档副本则复用；否则用新下载的文件补一份归档
                 val now = System.currentTimeMillis()
-                if (existing.fileUri == null && downloadPath != null) {
+                if (existing.fileUri?.let { File(it).isFile } != true && downloadPath != null) {
                     val archived = copyToHistoryDir(downloadPath, content.fileName, hash)
                     dao.upsert(HistoryItemEntity.from(existing.copy(
                         syncStatus = HistorySyncStatus.Synced,
@@ -190,34 +193,6 @@ class HistoryService(context: Context, val serverKey: String) {
                 // 仅新增了文件才需要检查磁盘配额（文本不占历史目录）
                 if (fileUri != null) enforceDiskLimit()
             }
-        }
-    }
-
-    /**
-     * 按服务器规则计算内容 hash（与 HashUtils.computeContentHash 对齐，额外支持 content:// URI）。
-     * 分块流式计算，避免大文件整块读入内存。
-     */
-    private fun computeHashForContent(content: ClipboardContent): String {
-        if (content.type == ClipboardContentType.Text || !content.hasData ||
-            content.fileName.isNullOrBlank() || content.fileUri.isNullOrBlank()) {
-            return HashUtils.sha256(content.text)
-        }
-        val fileUri = content.fileUri!!
-        val fileName = content.fileName!!
-        return try {
-            if (fileUri.startsWith("content://")) {
-                val uri = android.net.Uri.parse(fileUri)
-                val input = ctx.contentResolver.openInputStream(uri)
-                if (input != null) HashUtils.computeFileHash(fileName, input)
-                else HashUtils.sha256(content.text)
-            } else {
-                val f = java.io.File(fileUri)
-                if (f.exists()) HashUtils.computeFileHash(fileName, f)
-                else HashUtils.sha256(content.text)
-            }
-        } catch (e: Exception) {
-            Logger.warn(TAG, "computeHashForContent: fallback to text hash: ${io.github.erenche.syncclipboard.common.util.SafeDiagnostics.failure(e)}")
-            HashUtils.sha256(content.text)
         }
     }
 
@@ -311,7 +286,11 @@ class HistoryService(context: Context, val serverKey: String) {
         return HistoryRecordDto(
             hash = item.profileHash,
             type = item.type,
-            text = item.text,
+            text = when (item.type) {
+                ClipboardContentType.Image, ClipboardContentType.File -> item.text.ifBlank { item.dataName.orEmpty() }
+                else -> item.text
+            },
+            attachmentName = item.dataName,
             createTime = java.time.Instant.ofEpochMilli(item.timestamp).toString(),
             lastModified = java.time.Instant.ofEpochMilli(item.lastModified).toString(),
             lastAccessed = java.time.Instant.ofEpochMilli(item.lastAccessed).toString(),
@@ -615,32 +594,11 @@ class HistoryService(context: Context, val serverKey: String) {
 
     // ─── 内部方法 ────────────────────────────────────────────────
 
-    /** 复制文件到持久化历史目录，返回新文件路径。
-     *  支持本地路径与 content:// URI（如分享上传时 app FileProvider 授权的 URI）。 */
-    private fun copyToHistoryDir(sourceUri: String, fileName: String?, hash: String): String? {
+    private fun copyToHistoryDir(downloadPath: String, fileName: String?, hash: String): String? {
         return try {
-            val name = fileName ?: "file_$hash"
-            val dest = File(historyDir, "${hash}_${name}")
-            if (sourceUri.startsWith("content://")) {
-                val uri = android.net.Uri.parse(sourceUri)
-                ctx.contentResolver.openInputStream(uri)?.use { input ->
-                    dest.outputStream().use { output -> input.copyTo(output) }
-                } ?: run {
-                    Logger.warn(TAG, "openInputStream returned null for $sourceUri")
-                    return null
-                }
-            } else {
-                val src = File(sourceUri)
-                if (!src.exists()) {
-                    Logger.warn(TAG, "Source file not exists: $sourceUri")
-                    return null
-                }
-                src.copyTo(dest, overwrite = true)
-            }
-            Logger.debug(TAG, "Copied to history dir: $sourceUri -> ${dest.absolutePath}")
-            dest.absolutePath
+            attachments.storeDownload(File(downloadPath), hash, fileName)
         } catch (e: Exception) {
-            Logger.error(TAG, "Failed to copy to history dir: $sourceUri", e)
+            Logger.warn(TAG, "Failed to archive download: ${e.javaClass.simpleName}")
             null
         }
     }
@@ -668,7 +626,7 @@ class HistoryService(context: Context, val serverKey: String) {
      * - 本地独有记录（LocalOnly）：文件是唯一副本，放弃数据并软删除记录（服务器本就没有）。
      * - 孤儿文件（DB 无对应记录）：直接删除。
      */
-    fun enforceDiskLimit() {
+    fun enforceDiskLimit(currentUpload: String? = null) {
         val now = System.currentTimeMillis()
         synchronized(this) {
             if (now - lastDiskLimitCheck < DISK_LIMIT_INTERVAL_MS) return
@@ -678,6 +636,11 @@ class HistoryService(context: Context, val serverKey: String) {
         var total = files.sumOf { it.length() }
         var count = files.size
         if (total <= MAX_DISK_BYTES && count <= MAX_DISK_FILES) return
+
+        // 未完成的上传只有这一份可读副本。队列暂时无法读取时推迟淘汰。
+        val queued = runCatching {
+            UploadQueue.snapshot(ctx, serverKey).mapNotNull { it.content.fileUri }.toSet()
+        }.getOrElse { return }
 
         data class Entry(val file: File, val item: HistoryItem?, val len: Long)
 
@@ -691,6 +654,7 @@ class HistoryService(context: Context, val serverKey: String) {
         var removed = 0
         for (e in entries) {
             if (total <= MAX_DISK_BYTES && count <= MAX_DISK_FILES) break
+            if (e.file.absolutePath == currentUpload || e.file.absolutePath in queued) continue
             val item = e.item
             if (item != null && !item.isDeleted) {
                 try {

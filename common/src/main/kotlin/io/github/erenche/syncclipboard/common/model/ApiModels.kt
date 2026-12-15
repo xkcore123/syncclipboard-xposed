@@ -80,7 +80,9 @@ data class HistoryRecordDto(
     val size: Long? = null,
     val hasData: Boolean? = null,
     val version: Int? = null,
-    val isDeleted: Boolean? = null
+    val isDeleted: Boolean? = null,
+    /** multipart 文件名只供本地上传使用，不属于服务器 JSON。 */
+    @kotlinx.serialization.Transient val attachmentName: String? = null
 )
 
 /**

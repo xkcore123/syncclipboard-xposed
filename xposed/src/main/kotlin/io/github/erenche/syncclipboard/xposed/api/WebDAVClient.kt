@@ -1,13 +1,11 @@
 package io.github.erenche.syncclipboard.xposed.api
 
 import java.util.Base64
-import io.github.erenche.syncclipboard.common.model.ClipboardContent
 import io.github.erenche.syncclipboard.common.model.ClipboardContentType
 import io.github.erenche.syncclipboard.common.model.HistoryRecordDto
 import io.github.erenche.syncclipboard.common.model.HistoryRecordUpdateDto
 import io.github.erenche.syncclipboard.common.model.HistoryStatisticsDto
 import io.github.erenche.syncclipboard.common.model.ProfileDto
-import io.github.erenche.syncclipboard.common.util.HashUtils
 import io.github.erenche.syncclipboard.common.util.Logger
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
@@ -148,6 +146,7 @@ class WebDAVClient(
 
         // 分块流式上传：按块读取并上报真实字节进度
         val total = file.length()
+        onProgress?.invoke(0L, total)
         val body = CountingFileContent(file, ContentType.Application.OctetStream) { sent ->
             onProgress?.invoke(sent, total)
         }
@@ -160,6 +159,7 @@ class WebDAVClient(
             runCatching { response.bodyAsText() }
             throw IllegalStateException("WebDAV file upload failed: HTTP ${response.status.value}")
         }
+        onProgress?.invoke(total, total)
     }
 
     /**
@@ -181,27 +181,6 @@ class WebDAVClient(
         } catch (e: Exception) {
             Logger.warn(TAG, "ensureDataDirectoryExists: ${io.github.erenche.syncclipboard.common.util.SafeDiagnostics.failure(e)}")
         }
-    }
-
-    override suspend fun putContent(content: ClipboardContent, onProgress: ((Long, Long) -> Unit)?) {
-        if (content.hasData && content.fileUri != null && content.fileName != null) {
-            val name = content.fileName!!
-            val uri = content.fileUri!!
-            val fileLen = runCatching { File(uri).length() }.getOrDefault(content.fileSize ?: 0L)
-            onProgress?.invoke(0L, fileLen)
-            putFile(name, uri) { sent, total -> onProgress?.invoke(sent, total) }
-            onProgress?.invoke(fileLen, fileLen)
-        }
-
-        val profile = ProfileDto(
-            type = content.type,
-            hash = HashUtils.computeContentHash(content),
-            text = content.text,
-            hasData = content.hasData,
-            dataName = content.fileName,
-            size = content.fileSize
-        )
-        putClipboard(profile)
     }
 
     override suspend fun testConnection() {

@@ -1,12 +1,10 @@
 package io.github.erenche.syncclipboard.xposed.api
 
-import io.github.erenche.syncclipboard.common.model.ClipboardContent
 import io.github.erenche.syncclipboard.common.model.ClipboardContentType
 import io.github.erenche.syncclipboard.common.model.HistoryRecordDto
 import io.github.erenche.syncclipboard.common.model.HistoryRecordUpdateDto
 import io.github.erenche.syncclipboard.common.model.HistoryStatisticsDto
 import io.github.erenche.syncclipboard.common.model.ProfileDto
-import io.github.erenche.syncclipboard.common.util.HashUtils
 import io.github.erenche.syncclipboard.common.util.Logger
 import kotlinx.coroutines.cancel
 import io.ktor.client.request.header
@@ -231,22 +229,6 @@ class S3Client(
         }
         onProgress?.invoke(total, total)
         Logger.info(TAG, "File uploaded to S3: $fileName")
-    }
-
-    override suspend fun putContent(content: ClipboardContent, onProgress: ((Long, Long) -> Unit)?) {
-        if (content.hasData && content.fileUri != null && content.fileName != null) {
-            putFile(content.fileName!!, content.fileUri!!, onProgress)
-        }
-
-        val profile = ProfileDto(
-            type = content.type,
-            hash = HashUtils.computeContentHash(content),
-            text = content.text,
-            hasData = content.hasData,
-            dataName = content.fileName,
-            size = content.fileSize
-        )
-        putClipboard(profile)
     }
 
     /**

@@ -1,13 +1,11 @@
 package io.github.erenche.syncclipboard.xposed.api
 
 import android.util.Base64
-import io.github.erenche.syncclipboard.common.model.ClipboardContent
 import io.github.erenche.syncclipboard.common.model.ClipboardContentType
 import io.github.erenche.syncclipboard.common.model.HistoryRecordDto
 import io.github.erenche.syncclipboard.common.model.HistoryRecordUpdateDto
 import io.github.erenche.syncclipboard.common.model.HistoryStatisticsDto
 import io.github.erenche.syncclipboard.common.model.ProfileDto
-import io.github.erenche.syncclipboard.common.util.HashUtils
 import io.github.erenche.syncclipboard.common.util.Logger
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
@@ -152,6 +150,7 @@ class SyncClipboardHttpClient(
 
         // 分块流式上传：按块读取并上报真实字节进度（onUpload 对 OkHttp 引擎只在结尾回调一次）
         val total = file.length()
+        onProgress?.invoke(0L, total)
         val body = CountingFileContent(file, ContentType.Application.OctetStream) { sent ->
             onProgress?.invoke(sent, total)
         }
@@ -165,32 +164,7 @@ class SyncClipboardHttpClient(
             runCatching { response.bodyAsText() }
             throw IllegalStateException("File upload failed: HTTP ${response.status.value}")
         }
-    }
-
-    override suspend fun putContent(content: ClipboardContent, onProgress: ((Long, Long) -> Unit)?) {
-        // 如果有文件数据，先上传文件（引擎侧已把 content:// 转为本地临时路径）
-        if (content.hasData && content.fileUri != null && content.fileName != null) {
-            val name = content.fileName!!
-            val uri = content.fileUri!!
-            val fileLen = runCatching { File(uri).length() }.getOrDefault(content.fileSize ?: 0L)
-            onProgress?.invoke(0L, fileLen)
-            putFile(name, uri) { sent, total -> onProgress?.invoke(sent, total) }
-            onProgress?.invoke(fileLen, fileLen)
-        }
-
-        // 计算 profile hash
-        val hash = HashUtils.computeContentHash(content)
-
-        // 上传 profile
-        val profile = ProfileDto(
-            type = content.type,
-            hash = hash,
-            text = content.text,
-            hasData = content.hasData,
-            dataName = content.fileName,
-            size = content.fileSize
-        )
-        putClipboard(profile)
+        onProgress?.invoke(total, total)
     }
 
     override suspend fun testConnection() {
@@ -299,7 +273,8 @@ class SyncClipboardHttpClient(
                             InputProvider { dataFile.inputStream().asInput().buffered() },
                             Headers.build {
                                 set(HttpHeaders.ContentType, ContentType.Application.OctetStream.toString())
-                                set(HttpHeaders.ContentDisposition, "filename=\"${dataFile.name}\"")
+                                val name = record.attachmentName?.takeIf { it.isNotBlank() } ?: dataFile.name.removePrefix("${record.hash}_")
+                                set(HttpHeaders.ContentDisposition, "filename=\"$name\"")
                             }
                         )
                     }

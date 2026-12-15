@@ -1,16 +1,23 @@
 package io.github.erenche.syncclipboard.xposed.api
 
+import io.github.erenche.syncclipboard.common.model.ClipboardContent
 import io.github.erenche.syncclipboard.common.model.ClipboardContentType
+import io.github.erenche.syncclipboard.common.model.HistoryRecordDto
+import io.github.erenche.syncclipboard.common.model.ProfileDto
 import io.github.erenche.syncclipboard.common.model.HistoryRecordUpdateDto
 import io.github.erenche.syncclipboard.common.util.Logger
+import io.github.erenche.syncclipboard.xposed.history.AttachmentStore
+import io.github.erenche.syncclipboard.xposed.sync.QueuedUpload
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.engine.mock.toByteArray
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.Job
+import kotlinx.serialization.json.Json
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Rule
@@ -24,6 +31,78 @@ class NetworkClientTest {
     private fun http(status: HttpStatusCode, body: String): HttpClient = HttpClient(MockEngine {
         respond(body, status, headersOf(HttpHeaders.ContentType, "application/json"))
     }) { install(ContentNegotiation) { json() } }
+
+    @Test fun invalidAttachmentNeverPublishesAProfile() = runBlocking {
+        var requests = 0
+        val engine = MockEngine { requests++; respond("") }
+        val file = folder.newFile("image.png")
+        val shot = ClipboardContent(ClipboardContentType.Image, "", file.path, file.name, hasData = true)
+        SyncClipboardHttpClient("https://example.test", httpClient = HttpClient(engine)).use { client ->
+            for (bad in listOf(shot, shot.copy(hasData = false), shot.copy(fileUri = null),
+                    shot.copy(fileUri = "content://test/unavailable"), shot.copy(fileName = null))) {
+                assertTrue(runCatching { client.putContent(bad) }.isFailure)
+            }
+            file.writeText("short")
+            assertTrue(runCatching { client.putContent(shot.copy(fileSize = 100)) }.isFailure)
+        }
+        assertEquals(0, requests)
+    }
+
+    @Test fun offlineRetryUsesArchivedBytesAndOriginalNameBeforePublishing() = runBlocking {
+        val name = "图".repeat(83) + "12.png"
+        val bytes = byteArrayOf(2, 4, 8)
+        val clip = ClipboardContent(ClipboardContentType.Image, "", "content://test/1", name, hasData = true)
+        val snapshot = AttachmentStore(folder.root).archive(clip) { bytes.inputStream() }
+        val requests = mutableListOf<String>()
+        val engine = MockEngine { request ->
+            assertEquals(HttpMethod.Put, request.method)
+            val path = request.url.encodedPath.decodeURLPart()
+            requests.add(path)
+            if (path == "/file/$name") {
+                assertArrayEquals(bytes, request.body.toByteArray())
+                respond("", if (requests.size == 1) HttpStatusCode.ServiceUnavailable else HttpStatusCode.OK)
+            } else {
+                val profile = Json.decodeFromString<ProfileDto>(request.body.toByteArray().decodeToString())
+                assertEquals(name, profile.dataName)
+                assertEquals(snapshot.profileHash, profile.hash)
+                assertEquals(3L, profile.size)
+                assertTrue(profile.hasData)
+                respond("")
+            }
+        }
+        val transport = HttpClient(engine) { install(ContentNegotiation) { json() } }
+        SyncClipboardHttpClient("https://example.test", httpClient = transport).use { client ->
+            assertTrue(runCatching { client.putContent(snapshot) }.isFailure)
+            assertEquals(listOf("/file/$name"), requests)
+            val persisted = Json.encodeToString(QueuedUpload.serializer(), QueuedUpload(snapshot))
+            val replay = Json.decodeFromString<QueuedUpload>(persisted)
+            client.putContent(replay.content)
+        }
+        assertEquals(listOf("/file/$name", "/file/$name", "/SyncClipboard.json"), requests)
+    }
+
+    @Test fun historyMultipartNeverUsesTheInternalShortenedName() = runBlocking {
+        val name = "图".repeat(83) + "12.png"
+        val file = folder.newFile("private_file.png").apply { writeText("img") }
+        val dto = HistoryRecordDto("abc", ClipboardContentType.Image, name, hasData = true, attachmentName = name)
+        val response = Json.encodeToString(HistoryRecordDto.serializer(), dto)
+        assertFalse(response.contains("attachmentName"))
+        var posted = false
+        val engine = MockEngine { request ->
+            if (request.method == HttpMethod.Post) {
+                val body = request.body.toByteArray().decodeToString()
+                assertTrue(body.contains("filename=\"$name\""))
+                assertFalse(body.contains(file.name))
+                posted = true
+            }
+            respond(response, headers = headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val transport = HttpClient(engine) { install(ContentNegotiation) { json() } }
+        SyncClipboardHttpClient("https://example.test", httpClient = transport).use { client ->
+            assertNotNull(client.uploadHistoryRecord(dto, file.path))
+        }
+        assertTrue(posted)
+    }
 
     @Test fun authenticationAndMissingEndpointAreNotSuccess() = runBlocking {
         for (status in listOf(HttpStatusCode.Unauthorized, HttpStatusCode.NotFound)) {

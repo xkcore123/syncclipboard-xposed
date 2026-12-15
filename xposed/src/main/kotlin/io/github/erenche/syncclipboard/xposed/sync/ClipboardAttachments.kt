@@ -13,6 +13,7 @@ import io.github.erenche.syncclipboard.common.model.ClipboardContent
 import io.github.erenche.syncclipboard.common.model.ClipboardContentType
 import io.github.erenche.syncclipboard.common.util.ClipboardGroup
 import io.github.erenche.syncclipboard.xposed.history.EngineStorage
+import io.github.erenche.syncclipboard.xposed.history.checkAttachmentSize
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -42,7 +43,7 @@ internal object ClipboardAttachments {
         uri.pathSegments.firstOrNull() == "cache" &&
         uri.pathSegments.getOrNull(1) in setOf("clipboard-received", "clipboard-preview")
 
-    fun createGroup(context: Context, uris: List<Uri>): ClipboardContent {
+    fun createGroup(context: Context, uris: List<Uri>, sizes: Map<Uri, Long?>, images: Set<Uri>): ClipboardContent {
         require(uris.size in 2..ClipboardGroup.MAX_ENTRIES && uris.none(::isOwn))
         val directory = EngineStorage.uploadTempDir(context).also { it.mkdirs() }
         val file = File.createTempFile("clipboard-group-", ".zip", directory)
@@ -66,6 +67,7 @@ internal object ClipboardAttachments {
                             digest.update(data, 0, count)
                         }
                     }
+                    checkAttachmentSize(size, sizes[uri], uri in images || ClipFileName.isImage(name))
                     zip.closeEntry()
                     remaining -= size
                     entries.add(ClipboardGroup.Entry(unique, size, digest.digest().joinToString("") { "%02x".format(it) }))

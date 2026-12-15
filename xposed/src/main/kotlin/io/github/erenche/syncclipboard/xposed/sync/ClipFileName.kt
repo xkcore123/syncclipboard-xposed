@@ -16,6 +16,9 @@ internal object ClipFileName {
 
     private val ILLEGAL_CHARS = Regex("""[\u0000-\u001f<>:"|?*]""")
     private val EXTENSION = Regex("[a-z0-9]{1,10}")
+    private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif")
+
+    fun isImage(name: String?): Boolean = name?.substringAfterLast('.', "")?.lowercase() in IMAGE_EXTENSIONS
 
     /**
      * @param displayName provider 返回的 DISPLAY_NAME，可能为 null

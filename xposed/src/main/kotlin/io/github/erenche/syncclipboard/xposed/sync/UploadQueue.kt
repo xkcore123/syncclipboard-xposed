@@ -17,8 +17,7 @@ import kotlinx.serialization.json.Json
  * 引擎触发重放，队列按服务器隔离，避免切换服务器后误上传。
  *
  * 持久化到 SharedPreferences（JSON）：SystemUI 进程重启后队列仍在。
- * Root 模式优先引用本地历史归档。仅有原始 content:// URI 时，重启后可能失去读取权限，
- * 重试时按普通失败处理。
+ * 新附件引用本地历史归档；旧队列中的 content:// 在首次可读时迁移。
  */
 @Serializable
 data class QueuedUpload(
@@ -102,10 +101,10 @@ object UploadQueue {
 
     /** 记录一次失败重试计数（达到上限后由调用方丢弃） */
     @Synchronized
-    fun markRetry(context: Context, serverKey: String, key: String) {
+    fun markRetry(context: Context, serverKey: String, key: String, pending: ClipboardContent? = null) {
         val list = snapshot(context, serverKey).map { item ->
             if (contentKey(item.content) == key) {
-                item.copy(retryCount = item.retryCount + 1)
+                item.copy(content = pending ?: item.content, retryCount = item.retryCount + 1)
             } else {
                 item
             }
@@ -119,6 +118,7 @@ object UploadQueue {
                 json.encodeToString(ListSerializer(QueuedUpload.serializer()), list))
         } catch (e: Exception) {
             Logger.warn(TAG, "Failed to persist upload queue: ${io.github.erenche.syncclipboard.common.util.SafeDiagnostics.failure(e)}")
+            throw e
         }
     }
 }

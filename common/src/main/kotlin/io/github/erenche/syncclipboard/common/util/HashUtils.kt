@@ -3,6 +3,8 @@ package io.github.erenche.syncclipboard.common.util
 import io.github.erenche.syncclipboard.common.model.ClipboardContent
 import io.github.erenche.syncclipboard.common.model.ClipboardContentType
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 
 /**
@@ -18,13 +20,16 @@ object HashUtils {
     }
 
     /** 流式计算 InputStream 的 SHA-256（64KB 分块，不整块读入内存），小写十六进制 */
-    fun sha256(input: java.io.InputStream): String {
+    fun sha256(input: InputStream): String = hashStream(input, null)
+
+    private fun hashStream(input: InputStream, copyTo: OutputStream?): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(64 * 1024)
         input.use { stream ->
             while (true) {
                 val n = stream.read(buffer)
                 if (n < 0) break
+                copyTo?.write(buffer, 0, n)
                 digest.update(buffer, 0, n)
             }
         }
@@ -53,37 +58,23 @@ object HashUtils {
     fun computeFileHash(fileName: String, file: File): String =
         computeFileHash(fileName, file.inputStream())
 
-    /** 输入流版本（分块流式计算，调用方负责流的生命周期） */
-    fun computeFileHash(fileName: String, input: java.io.InputStream): String {
-        val contentHash = sha256(input).uppercase()
+    fun computeFileHash(fileName: String, input: InputStream): String = computeFileHash(fileName, input, null)
+
+    /** 归档时直接对写入的字节计算协议哈希，关闭输入流，输出流由调用方关闭。 */
+    fun computeFileHash(fileName: String, input: InputStream, copyTo: OutputStream?): String {
+        val contentHash = hashStream(input, copyTo).uppercase()
         val combined = "$fileName|$contentHash"
         return sha256(combined)
     }
 
-    /**
-     * 根据 ClipboardContent 计算 profileHash（文件路径必须可读）。
-     *
-     * - Text → SHA256(text)
-     * - Image/File（绝对路径）→ computeFileHash(fileName, file)（分块流式，无内存尖峰）
-     * - Image/File（无法读取文件）→ 降级为 SHA256(text)（通常为空字符串，仅作占位）
-     *
-     * 注意：content:// URI 需要 ContentResolver，无法在此处直接读取；
-     * 调用方（HistoryService）负责预先将 URI 转换为输入流再调用 computeFileHash。
-     */
+    /** 附件必须先归档为可读文件；不能用预览文本代替丢失的文件。 */
     fun computeContentHash(content: ClipboardContent): String {
-        if (content.type != ClipboardContentType.Text &&
-            content.hasData &&
-            !content.fileName.isNullOrBlank() &&
-            !content.fileUri.isNullOrBlank()
-        ) {
-            return try {
-                val file = File(content.fileUri!!)
-                if (file.exists()) computeFileHash(content.fileName!!, file)
-                else sha256(content.text)
-            } catch (_: Exception) {
-                sha256(content.text)
-            }
-        }
-        return sha256(content.text)
+        if (content.type == ClipboardContentType.Text && !content.hasData) return sha256(content.text)
+        require(content.hasData && !content.fileName.isNullOrBlank())
+        val file = File(requireNotNull(content.fileUri))
+        require(file.isFile && file.canRead()) { "Clipboard attachment unavailable" }
+        content.profileHash?.takeIf { it.isNotBlank() }?.let { return it }
+        require(content.type != ClipboardContentType.Group) { "Missing group hash" }
+        return computeFileHash(content.fileName, file)
     }
 }

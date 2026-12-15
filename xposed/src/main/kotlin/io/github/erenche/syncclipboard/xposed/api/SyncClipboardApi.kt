@@ -6,6 +6,9 @@ import io.github.erenche.syncclipboard.common.model.HistoryRecordDto
 import io.github.erenche.syncclipboard.common.model.HistoryRecordUpdateDto
 import io.github.erenche.syncclipboard.common.model.HistoryStatisticsDto
 import io.github.erenche.syncclipboard.common.model.ProfileDto
+import io.github.erenche.syncclipboard.common.util.HashUtils
+import io.github.erenche.syncclipboard.xposed.history.checkAttachmentSize
+import java.io.File
 
 /**
  * SyncClipboard API 接口 — 对应 TypeScript ISyncClipboardAPI + IHistoryAPI。
@@ -34,7 +37,14 @@ interface SyncClipboardApi : java.io.Closeable {
      * 上传剪贴板内容（先上传数据文件，再上传配置）。
      *  @param onProgress 文件字节级上传进度（sentBytes, totalBytes），仅文件类型时产生
      */
-    suspend fun putContent(content: ClipboardContent, onProgress: ((Long, Long) -> Unit)? = null)
+    suspend fun putContent(content: ClipboardContent, onProgress: ((Long, Long) -> Unit)? = null) {
+        val size = content.checkedUploadSize()
+        val hash = HashUtils.computeContentHash(content)
+        if (content.hasData) {
+            putFile(requireNotNull(content.fileName), requireNotNull(content.fileUri), onProgress)
+        }
+        putClipboard(ProfileDto(content.type, hash, content.text, content.hasData, content.fileName, size))
+    }
 
     /**
      * 查询服务器历史记录（原项目 `POST /api/history/query`）。
@@ -100,4 +110,23 @@ interface SyncClipboardApi : java.io.Closeable {
 
     /** 测试服务器连接 */
     suspend fun testConnection()
+}
+
+/** 单文件以实际字节数为准；文件组和长文本的 size 是逻辑长度。 */
+internal fun ClipboardContent.checkedUploadSize(): Long? {
+    if (type == ClipboardContentType.Text && !hasData) return fileSize
+    require(hasData && !fileName.isNullOrBlank())
+    val file = File(requireNotNull(fileUri))
+    check(file.isFile && file.canRead()) { "Clipboard attachment unavailable" }
+    val bytes = file.length()
+    return when (type) {
+        ClipboardContentType.Image, ClipboardContentType.File -> {
+            checkAttachmentSize(bytes, fileSize, type == ClipboardContentType.Image)
+            bytes
+        }
+        else -> {
+            check(bytes > 0)
+            fileSize
+        }
+    }
 }

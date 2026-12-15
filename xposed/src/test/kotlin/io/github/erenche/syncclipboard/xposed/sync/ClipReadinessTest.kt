@@ -7,6 +7,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ClipReadinessTest {
+    @Test fun mediaNeedsConfirmedPublicationAndImagesCannotBeEmpty() {
+        assertFalse(clipReady(true, null, 123, true))
+        assertFalse(clipReady(true, true, 123, true))
+        assertFalse(clipReady(true, false, 0, true))
+        assertTrue(clipReady(true, false, 123, true))
+        assertFalse(clipReady(false, null, 0, true))
+        assertTrue(clipReady(false, null, null, true))
+        assertTrue(clipReady(false, null, 0, false))
+        assertTrue(clipReady(true, false, 0, false))
+    }
+
+    @Test fun timingSeparatesDispatchWaitArchiveAndRootQueue() {
+        var now = 100L
+        val t = ClipTiming { now }
+        now += 15
+        t.startWait()
+        now += 3500
+        t.endWait()
+        now += 37
+        t.endPreparation()
+        now += 53
+        val line = t.report("root-queued")
+        assertEquals("ClipUpload result=root-queued dispatchMs=15 waitMs=3500 prepareMs=37 uploadMs=53 totalMs=3605", line)
+        assertEquals(line, io.github.erenche.syncclipboard.common.util.SafeDiagnostics.redact(line))
+    }
+
     @Test fun clearedDuringPublicationDropsEvenTheLastItem() = runBlocking {
         var generation = 1
         val result = awaitClipUris(listOf("shot"), { generation != 1 }, { 0L }) { _, _ ->

@@ -59,13 +59,14 @@ internal class RootClipboardClient(
 
         val name = content.fileName ?: throw RootNetworkException("Missing clipboard filename")
         val file = readableFile(content.fileUri)
+        val size = content.checkedUploadSize()
         val dataHash = HashUtils.sha256(file.inputStream()).uppercase()
         val hash = when (content.type) {
             ClipboardContentType.Group, ClipboardContentType.Text ->
                 content.profileHash ?: throw RootNetworkException("Missing clipboard profile hash")
             ClipboardContentType.Image, ClipboardContentType.File -> HashUtils.sha256("$name|$dataHash")
         }
-        val profile = ProfileDto(content.type, hash, content.text, true, name, content.fileSize ?: file.length(), dataHash)
+        val profile = ProfileDto(content.type, hash, content.text, true, name, size ?: file.length(), dataHash)
         sendFile(name, file, profile, engineKey, progress)
     }
 
@@ -129,7 +130,8 @@ internal class RootClipboardClient(
             }
         }
         val file = if (record.hasData == true) readableFile(filePath) else null
-        return sendHistoryRecord(record, file, file?.name?.removePrefix("${record.hash}_"))
+        val name = record.attachmentName?.takeIf { it.isNotBlank() } ?: file?.name?.removePrefix("${record.hash}_")
+        return sendHistoryRecord(record, file, name)
     }
 
     private suspend fun sendHistoryRecord(record: HistoryRecordDto, file: File?, name: String?): HistoryRecordDto? {

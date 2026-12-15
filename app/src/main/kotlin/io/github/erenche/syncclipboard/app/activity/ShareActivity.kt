@@ -184,7 +184,7 @@ class ShareActivity : BaseActivity() {
             val prepared = mutableListOf<Prepared>()
             for (uri in uris) {
                 val display = sanitizeFileName(queryDisplayName(uri) ?: "share_${System.currentTimeMillis()}")
-                val localFile = withContext(Dispatchers.IO) { copyToCache(uri, display) }
+                val localFile = withContext(Dispatchers.IO) { copyToCache(uri) }
                 if (localFile != null) {
                     prepared.add(Prepared(localFile, display, isImageUri(uri, intentType)))
                 } else {
@@ -358,20 +358,33 @@ class ShareActivity : BaseActivity() {
     /** 文件名清理：去路径分隔符与非法字符，限制长度 */
     private fun sanitizeFileName(name: String): String {
         val cleaned = name.substringAfterLast('/').substringAfterLast('\\')
-            .replace(Regex("[\\\\/:*?\"<>|\\u0000]"), "_")
-            .trim()
-            .take(120)
-        return cleaned.ifBlank { "share_${System.currentTimeMillis()}" }
+            .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_")
+            .trim().trimEnd('.', ' ')
+        if (cleaned.isNotBlank() && cleaned.toByteArray().size <= 255) return cleaned
+        val extension = cleaned.substringAfterLast('.', "").takeIf { it.length in 1..10 && it.all(Char::isLetterOrDigit) }
+        return "share_${System.currentTimeMillis()}" + (extension?.let { ".$it" } ?: "")
     }
 
-    private fun copyToCache(uri: Uri, displayName: String): File? {
+    private fun copyToCache(uri: Uri): File? {
         return try {
             val dir = File(cacheDir, "share").apply { mkdirs() }
-            val dest = File(dir, "${System.currentTimeMillis()}_$displayName")
+            val expected = runCatching {
+                contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
+                    if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
+                }
+            }.getOrNull()
             contentResolver.openInputStream(uri)?.use { input ->
-                dest.outputStream().use { output -> input.copyTo(output) }
-            } ?: return null
-            dest
+                // 对外名称单独传给引擎，缓存名不再拼接时间戳和原始文件名。
+                val dest = File.createTempFile("share-", ".tmp", dir)
+                try {
+                    val bytes = dest.outputStream().use { output -> input.copyTo(output) }
+                    check(expected == null || expected <= 0L || expected == bytes)
+                    dest
+                } catch (e: Exception) {
+                    dest.delete()
+                    throw e
+                }
+            }
         } catch (e: Exception) {
             Logger.error(TAG, "copyToCache failed", e)
             null
