@@ -1,6 +1,6 @@
 <resources>
     <string name="route_title">Switch servers by network</string>
-    <string name="route_help">Checks once per connection. Wi-Fi name wins, then the most specific subnet. Manual selection lasts until reconnect or a rule change.</string>
+    <string name="route_help">Checks once per connection. BSSID comes first, then Wi-Fi name, then the most specific subnet. Reconnecting or editing rules restores automatic selection.</string>
     <string name="route_ssid">Wi-Fi name (SSID)</string>
     <string name="route_cidr">IP subnet (CIDR)</string>
     <string name="route_wifi">Other Wi-Fi</string>
@@ -18,6 +18,15 @@
     <string name="route_remove">Delete rule</string>
     <string name="route_type">Match by</string>
     <string name="route_server">Server</string>
-    <string name="route_invalid">Enter a unique Wi-Fi name or valid subnet and choose a server.</string>
-    <string name="route_hint">If Android hides the Wi-Fi name, subnet rules still work. With no match, Other Wi-Fi applies.</string>
+    <string name="route_invalid">Check the rule format and choose a server.</string>
+    <string name="route_duplicate">Already assigned to %1$s. Edit the existing rule to change servers.</string>
+    <string name="route_hint">For Wi-Fi networks with the same name, add a BSSID rule for each. Other Wi-Fi applies when no rule matches.</string>
+    <string name="route_bssid">Access point (BSSID)</string>
+    <string name="route_read">Get current Wi-Fi details</string>
+    <string name="route_reading">Reading…</string>
+    <string name="route_fill">Tap to fill</string>
+    <string name="route_connect_wifi">Using mobile data. Connect to Wi-Fi first.</string>
+    <string name="route_changed">Wi-Fi details changed. Choose from the updated list.</string>
+    <string name="route_no_bssid">BSSID unavailable. Try enabling Location and reconnecting, or use distinct subnets.</string>
+    <string name="route_fallback_warning">If the BSSID is unavailable or unmatched, name rules still apply. Remove a shared name rule to distinguish networks with the same name.</string>
 </resources>

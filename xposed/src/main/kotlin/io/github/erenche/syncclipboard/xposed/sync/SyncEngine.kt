@@ -2,6 +2,7 @@ package io.github.erenche.syncclipboard.xposed.sync
 
 import io.github.erenche.syncclipboard.common.model.ServerRouter
 import io.github.erenche.syncclipboard.common.model.NetworkSnapshot
+import io.github.erenche.syncclipboard.common.model.WifiRuleInfo
 import io.github.erenche.syncclipboard.common.model.LinkKind
 import io.github.erenche.syncclipboard.common.model.RouteStatus
 import io.github.erenche.syncclipboard.common.model.routed
@@ -208,7 +209,7 @@ class SyncEngine private constructor() {
     private var powerPauseApplied = false
     /** 网络状态监听回调 */
     private var networkMonitor: DefaultNetworkMonitor? = null
-    private var network = NetworkSnapshot()
+    private val network get() = connections.decision
     private val connections = io.github.erenche.syncclipboard.common.model.ConnectionGate()
     private val router = ServerRouter()
     private var route: RouteStatus? = null
@@ -366,8 +367,7 @@ class SyncEngine private constructor() {
         isRunning = true
 
         if (savedConfig.routing.enabled && network.kind != LinkKind.OFFLINE) {
-            network = NetworkSnapshot()
-            connections.accept(network)
+            connections.accept(NetworkSnapshot())
             networkWasAvailable = false
             applyRoute()
         }
@@ -737,8 +737,7 @@ class SyncEngine private constructor() {
     @Synchronized
     private fun onNetwork(source: DefaultNetworkMonitor, snapshot: NetworkSnapshot) {
         if (!isRunning || source !== networkMonitor) return
-        if (savedConfig.routing.enabled && !connections.accept(snapshot)) return
-        network = snapshot
+        if (!connections.accept(snapshot) && savedConfig.routing.enabled) return
         val wasAvailable = networkWasAvailable
         networkWasAvailable = snapshot.kind != LinkKind.OFFLINE
         if (savedConfig.routing.enabled) applyRoute()
@@ -764,6 +763,7 @@ class SyncEngine private constructor() {
             data.getLong("revision") != Prefs.getPrefs(context).getLong("applied_app_revision", 0)) return false
         val index = data.getInt("index", -2)
         if (index != -1 && index !in savedConfig.servers.indices) return false
+        if (index == -1) connections.refreshDecision()
         router.override(savedConfig.servers.getOrNull(index)?.storageKey())
         applyRoute()
         return true
@@ -1286,11 +1286,13 @@ class SyncEngine private constructor() {
     fun onConfigChanged(newConfig: AppConfig) {
         val restart = newConfig.routing.enabled != savedConfig.routing.enabled
         val reroute = savedConfig.routing != newConfig.routing || savedConfig.servers != newConfig.servers
-        if (savedConfig.routing != newConfig.routing) router.override(null)
+        if (savedConfig.routing != newConfig.routing) {
+            router.override(null)
+            connections.refreshDecision()
+        }
         savedConfig = newConfig
         if (restart) {
-            network = NetworkSnapshot()
-            connections.accept(network)
+            connections.accept(NetworkSnapshot())
             networkWasAvailable = false
             registerNetworkMonitor()
         }
@@ -2998,6 +3000,16 @@ class SyncEngine private constructor() {
 
             onQuery(BridgeKeys.SET_ACTIVE_SERVER) {
                 reply(Bundle().apply { putBoolean("selected", selectServer(context, data)) })
+            }
+
+            onQuery(BridgeKeys.GET_WIFI_RULE_INFO) {
+                val snapshot = synchronized(this@SyncEngine) {
+                    connections.latest.takeIf { isRunning && savedConfig.routing.enabled }
+                }
+                reply(Bundle().apply {
+                    putString("kind", snapshot?.kind?.name)
+                    snapshot?.wifiInfo()?.let { putString("wifi", Json.encodeToString(WifiRuleInfo.serializer(), it)) }
+                })
             }
 
             onQuery(BridgeKeys.GET_SYNC_STATUS) {

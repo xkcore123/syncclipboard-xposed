@@ -40,6 +40,9 @@ object BridgeKeys {
     /** 获取同步状态 */
     const val GET_SYNC_STATUS = "get_sync_status"
 
+    /** 仅规则编辑器主动请求，不在常规同步状态中返回网络标识。 */
+    const val GET_WIFI_RULE_INFO = "get_wifi_rule_info"
+
     /** 获取当前剪贴板内容 */
     const val GET_CURRENT_CLIPBOARD = "get_current_clipboard"
 

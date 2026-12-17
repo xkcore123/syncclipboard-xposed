@@ -210,7 +210,7 @@ fun ServerConfigScreen(
         appConfig = appConfig,
         onRouting = { routing ->
             val next = Prefs.loadConfig(context).copy(routing = routing)
-            if (ConfigSyncCoordinator.save(context, next)) appConfig = next
+            ConfigSyncCoordinator.save(context, next).also { if (it) appConfig = next }
         },
         bottomPadding = bottomPadding,
         canBack = canBack,
@@ -226,7 +226,7 @@ fun ServerConfigScreen(
 @Composable
 private fun ServerListPane(
     appConfig: AppConfig,
-    onRouting: (ServerRouting) -> Unit,
+    onRouting: (ServerRouting) -> Boolean,
     bottomPadding: Dp,
     canBack: Boolean,
     onBack: () -> Unit,

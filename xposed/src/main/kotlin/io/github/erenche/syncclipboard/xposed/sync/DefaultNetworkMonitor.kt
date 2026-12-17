@@ -163,20 +163,26 @@ internal class DefaultNetworkMonitor(
             publish(this, NetworkSnapshot(network.networkHandle, kind))
             return
         }
-        val ips = properties.linkAddresses.map { it.address }
-            .filterNot { it.isLinkLocalAddress || it.isLoopbackAddress }.map { it.address }
+        val ips = properties.linkAddresses.filterNot { it.address.isLinkLocalAddress || it.address.isLoopbackAddress }
+        // A temporary address loss during initial setup must not lock in a fallback.
+        if (ips.isEmpty()) {
+            handler.removeCallbacks(settle)
+            settled = false
+            return
+        }
         if (!settled) {
-            if (ips.isEmpty()) return
             // Allow the initial burst of link and SSID updates to finish once.
             if (!handler.hasCallbacks(settle)) handler.postDelayed(settle, 750L)
             return
         }
-        val ssid = runCatching {
-            val info = if (Build.VERSION.SDK_INT >= 31) actual.transportInfo as? WifiInfo
-                else context.getSystemService(WifiManager::class.java).connectionInfo
-            info?.ssid?.takeUnless { it == WifiManager.UNKNOWN_SSID }
-                ?.removeSurrounding("\"")?.takeIf { it.isNotBlank() }
+        val info = runCatching {
+            if (Build.VERSION.SDK_INT >= 31) actual.transportInfo as? WifiInfo
+            else context.getSystemService(WifiManager::class.java).connectionInfo
         }.getOrNull()
-        if (ips.isNotEmpty()) publish(this, NetworkSnapshot(network.networkHandle, kind, ssid, ips))
+        val ssid = runCatching { info?.ssid }.getOrNull()?.takeUnless { it == WifiManager.UNKNOWN_SSID }
+            ?.removeSurrounding("\"")?.takeIf { it.isNotBlank() }
+        val bssid = runCatching { info?.bssid }.getOrNull()
+        publish(this, NetworkSnapshot(network.networkHandle, kind, ssid,
+            ips.map { it.address.address }, bssid, ips.map { it.prefixLength }))
     }
 }
