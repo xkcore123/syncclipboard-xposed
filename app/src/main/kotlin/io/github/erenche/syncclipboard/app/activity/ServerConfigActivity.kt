@@ -29,6 +29,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 import io.github.erenche.syncclipboard.app.R
+import io.github.erenche.syncclipboard.app.selectRuntimeServer
+import io.github.erenche.syncclipboard.app.ConfigSyncCoordinator
+import io.github.erenche.syncclipboard.common.model.routed
+import io.github.erenche.syncclipboard.common.model.ServerRouting
 import io.github.erenche.syncclipboard.app.compose.AppToolBarListContainer
 import io.github.erenche.syncclipboard.bridge.BridgeKeys
 import io.github.erenche.syncclipboard.bridge.SyncClipboardBridge
@@ -94,6 +98,8 @@ private fun ServerEditHost(
     var appConfig by remember { mutableStateOf(Prefs.loadConfig(context)) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
+    val scope = rememberCoroutineScope()
+    val active = appConfig.routed(rememberRoute(appConfig)).activeServerIndex
     val effectiveIndex = serverIndex.takeIf { it in appConfig.servers.indices } ?: -1
     val editingServer = effectiveIndex.takeIf { it >= 0 }?.let { appConfig.servers[it] }
 
@@ -107,7 +113,7 @@ private fun ServerEditHost(
     ServerEditPage(
         server = editingServer,
         serverIndex = effectiveIndex,
-        isActive = effectiveIndex >= 0 && effectiveIndex == appConfig.activeServerIndex,
+        isActive = effectiveIndex >= 0 && effectiveIndex == active,
         bottomPadding = 0.dp,
         showDeleteConfirm = showDeleteConfirm,
         onRequestDelete = { showDeleteConfirm = true },
@@ -126,9 +132,14 @@ private fun ServerEditHost(
                 saveAndFinish(newConfig)
             }
         },
-        onSetActive = if (effectiveIndex >= 0 && effectiveIndex != appConfig.activeServerIndex) {
+        onSetActive = if (effectiveIndex >= 0 && effectiveIndex != active) {
             {
-                saveAndFinish(appConfig.copy(activeServerIndex = effectiveIndex))
+                if (appConfig.routing.enabled) {
+                    scope.launch {
+                        if (context.selectRuntimeServer(appConfig, effectiveIndex)) onFinished(true)
+                        else Toast.makeText(context, R.string.route_unavailable, Toast.LENGTH_SHORT).show()
+                    }
+                } else saveAndFinish(appConfig.copy(activeServerIndex = effectiveIndex))
             }
         } else null,
         onBack = { onFinished(false) },
@@ -187,8 +198,20 @@ fun ServerConfigScreen(
 
     LaunchedEffect(Unit) { io.github.erenche.syncclipboard.app.ConfigSyncCoordinator.retry() }
 
+    DisposableEffect(context) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == Prefs.KEY_CONFIG) appConfig = Prefs.loadConfig(context)
+        }
+        Prefs.registerConfigListener(context, listener)
+        onDispose { Prefs.unregisterConfigListener(context, listener) }
+    }
+
     ServerListPane(
         appConfig = appConfig,
+        onRouting = { routing ->
+            val next = Prefs.loadConfig(context).copy(routing = routing)
+            if (ConfigSyncCoordinator.save(context, next)) appConfig = next
+        },
         bottomPadding = bottomPadding,
         canBack = canBack,
         onBack = { activity?.finish() },
@@ -203,6 +226,7 @@ fun ServerConfigScreen(
 @Composable
 private fun ServerListPane(
     appConfig: AppConfig,
+    onRouting: (ServerRouting) -> Unit,
     bottomPadding: Dp,
     canBack: Boolean,
     onBack: () -> Unit,
@@ -211,6 +235,7 @@ private fun ServerListPane(
 ) {
     val context = LocalContext.current
 
+    val route = rememberRoute(appConfig)
     AppToolBarListContainer(
         title = stringResource(R.string.activity_server_config),
         canBack = canBack,
@@ -227,7 +252,10 @@ private fun ServerListPane(
         }
     ) {
         val servers = appConfig.servers
-        val activeIndex = appConfig.activeServerIndex
+        val activeIndex = appConfig.routed(route).activeServerIndex
+        if (servers.isNotEmpty() || appConfig.routing.enabled) {
+            item("routing") { RoutingPreferences(appConfig, route, onRouting) }
+        }
 
         if (servers.isEmpty()) {
             item("empty") {

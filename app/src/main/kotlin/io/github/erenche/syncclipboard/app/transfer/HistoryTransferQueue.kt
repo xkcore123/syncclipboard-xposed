@@ -2,7 +2,7 @@ package io.github.erenche.syncclipboard.app.transfer
 
 import android.content.Context
 import android.provider.MediaStore
-import io.github.erenche.syncclipboard.common.Prefs
+import io.github.erenche.syncclipboard.app.runtimeServer
 import io.github.erenche.syncclipboard.common.model.ClipboardContentType
 import io.github.erenche.syncclipboard.common.model.HistoryItem
 import io.github.erenche.syncclipboard.common.model.ServerType
@@ -90,10 +90,10 @@ object HistoryTransferQueue {
         }
         if (candidates.isEmpty()) return
         val activeIds = activeIds()
-        val ids = _tasks.value.map { it.id }.toSet()
+        fun HistoryItem.taskKey() = "$sourceServer:$id"
         val newTasks = candidates
-            .filter { it.id !in activeIds }
-            .map { TransferTask(id = it.id, item = it) }
+            .filter { it.taskKey() !in activeIds }
+            .map { TransferTask(id = it.taskKey(), item = it) }
         // 已完成/失败/取消的同 id 任务：替换为重新下载
         _tasks.update { list ->
             val kept = list.filter { it.id !in newTasks.map { t -> t.id } }
@@ -219,18 +219,18 @@ object HistoryTransferQueue {
         try {
             val ctx = appContext ?: throw IOException("Transfer queue not initialized")
             val item = task.item
-            val config = Prefs.loadConfig(ctx)
+            val config = ctx.runtimeServer(item.sourceServer) ?: throw IOException("Server changed or unavailable")
             val server = config.servers.getOrNull(config.activeServerIndex)
                 ?: throw IOException("No active server")
             val fileName = item.dataName ?: "file_${item.id}"
             val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-            val tempFile = File(ctx.cacheDir, "transfer_${item.id}_$safeName")
+            val tempFile = File(ctx.cacheDir, "transfer_${task.id}_$safeName")
 
             val source: File
             if (server.type == ServerType.syncclipboard) {
                 Logger.info(TAG, "downloading ${item.id} from server")
                 val downloaded = downloadHistoryFile(ctx, config, item, tempFile) { progress ->
-                    if (jobCtx.isActive) updateTask(item.id) { it.copy(progress = progress) }
+                    if (jobCtx.isActive) updateTask(task.id) { it.copy(progress = progress) }
                 } ?: throw IOException("Server returned an error")
                 source = downloaded
             } else {
@@ -245,7 +245,7 @@ object HistoryTransferQueue {
 
             if (source != tempFile) tempFile.delete() // 清理临时下载文件
             if (jobCtx.isActive) {
-                updateTask(item.id) { it.copy(state = TransferState.COMPLETED, progress = 1f) }
+                updateTask(task.id) { it.copy(state = TransferState.COMPLETED, progress = 1f) }
                 Logger.info(TAG, "completed ${item.id}")
             }
         } catch (e: Exception) {

@@ -67,7 +67,8 @@ data class HistoryItem(
     /** 本地文件 URI */
     val fileUri: String? = null,
     /** 来源设备 */
-    val from: String? = null
+    val from: String? = null,
+    @kotlinx.serialization.Transient val sourceServer: String? = null
 )
 
 /**

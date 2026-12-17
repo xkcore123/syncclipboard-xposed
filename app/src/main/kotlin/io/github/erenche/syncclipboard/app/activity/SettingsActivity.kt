@@ -284,7 +284,7 @@ fun SyncSettingsCard(context: android.content.Context) {
     // 当前激活服务器类型：SyncClipboard 官方服务器显示息屏断开/省电断开设置，
     // 其他模式（WebDAV/S3）保留轮询间隔与息屏/省电停止轮询
     val isSyncClipboardServer =
-        config.servers.getOrNull(config.activeServerIndex)?.type == io.github.erenche.syncclipboard.common.model.ServerType.syncclipboard
+        config.servers.getOrNull(if (config.routing.enabled) rememberRoute(config)?.index ?: -1 else config.activeServerIndex)?.type == io.github.erenche.syncclipboard.common.model.ServerType.syncclipboard
 
     val intervalOptions = remember { listOf(1, 3, 5, 10, 15, 30, 60, 120, 300, 600) }
     val intervalLabels = remember(intervalOptions) {
@@ -442,7 +442,7 @@ fun SyncSettingsCard(context: android.content.Context) {
                         summary = stringResource(R.string.setting_disconnect_battery_saver_summary),
                         onCheckedChange = { toggleStopOnBattery(it) }
                     )
-                    SwitchPreference(
+                    if (!config.routing.enabled) SwitchPreference(
                         checked = stopOnMobileData,
                         title = stringResource(R.string.setting_disconnect_mobile_data),
                         summary = stringResource(R.string.setting_disconnect_mobile_data_summary),
@@ -462,7 +462,7 @@ fun SyncSettingsCard(context: android.content.Context) {
                         summary = stringResource(R.string.setting_stop_polling_screen_off_summary),
                         onCheckedChange = { toggleStopOnScreenOff(it) }
                     )
-                    SwitchPreference(
+                    if (!config.routing.enabled) SwitchPreference(
                         checked = stopOnMobileData,
                         title = stringResource(R.string.setting_stop_polling_mobile_data),
                         summary = stringResource(R.string.setting_stop_polling_mobile_data_summary),

@@ -72,7 +72,8 @@ data class AppConfig(
     /** Android 17 局域网兼容：为 SystemUI 补充网络权限。 */
     val enableSystemUiLocalNetworkAccess: Boolean = true,
     /** 使用安装在 KernelSU / Magisk 中的后台同步组件。 */
-    val useRootNetworkModule: Boolean = false
+    val useRootNetworkModule: Boolean = false,
+    val routing: ServerRouting = ServerRouting()
 )
 
 /**

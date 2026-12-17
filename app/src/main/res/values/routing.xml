@@ -1,0 +1,23 @@
+<resources>
+    <string name="route_title">Switch servers by network</string>
+    <string name="route_help">Checks once per connection. Wi-Fi name wins, then the most specific subnet. Manual selection lasts until reconnect or a rule change.</string>
+    <string name="route_ssid">Wi-Fi name (SSID)</string>
+    <string name="route_cidr">IP subnet (CIDR)</string>
+    <string name="route_wifi">Other Wi-Fi</string>
+    <string name="route_mobile">Mobile data</string>
+    <string name="route_pause">Pause sync</string>
+    <string name="route_paused">Sync paused by network rule</string>
+    <string name="route_offline">Offline or switching networks</string>
+    <string name="route_unknown">Cannot identify network behind VPN or unsupported network</string>
+    <string name="route_hidden">Wi-Fi name unavailable · Other Wi-Fi</string>
+    <string name="route_manual">Manual selection for this connection</string>
+    <string name="route_resume">Resume automatic selection</string>
+    <string name="route_missing">Server unavailable. Edit this rule.</string>
+    <string name="route_unavailable">Cannot confirm current server. Check the network and module status.</string>
+    <string name="route_add">Add rule</string>
+    <string name="route_remove">Delete rule</string>
+    <string name="route_type">Match by</string>
+    <string name="route_server">Server</string>
+    <string name="route_invalid">Enter a unique Wi-Fi name or valid subnet and choose a server.</string>
+    <string name="route_hint">If Android hides the Wi-Fi name, subnet rules still work. With no match, Other Wi-Fi applies.</string>
+</resources>

@@ -3,7 +3,7 @@ package io.github.erenche.syncclipboard.common.model
 import kotlinx.serialization.Serializable
 
 enum class SyncPhase {
-    STOPPED, DISABLED, UNCONFIGURED, OFFLINE, MOBILE, SCREEN, BATTERY, ROOT_MISSING,
+    STOPPED, DISABLED, ROUTE_PAUSED, UNCONFIGURED, OFFLINE, MOBILE, SCREEN, BATTERY, ROOT_MISSING,
     AUTH, FAILED, RETRYING, CONNECTING, POLLING, PUSH
 }
 
@@ -17,11 +17,13 @@ data class SyncOverview(
     val error: String?, val uploadError: String?, val exhausted: Boolean,
     val historyEnabled: Boolean, val historyBusy: Boolean, val historyError: String?,
     val pendingUploads: Int?, val pendingDeletes: Int?,
-    val uploadedAt: Long, val receivedAt: Long, val historyAt: Long
+    val uploadedAt: Long, val receivedAt: Long, val historyAt: Long,
+    val route: RouteStatus? = null, val revision: Long = 0
 ) {
     val phase: SyncPhase get() = when {
         !running -> SyncPhase.STOPPED
         !enabled -> SyncPhase.DISABLED
+        route != null && route.index < 0 -> SyncPhase.ROUTE_PAUSED
         !configured -> SyncPhase.UNCONFIGURED
         !online -> SyncPhase.OFFLINE
         mobilePaused -> SyncPhase.MOBILE

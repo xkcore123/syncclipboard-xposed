@@ -66,7 +66,7 @@ import io.github.erenche.syncclipboard.app.transfer.downloadHistoryFile
 import io.github.erenche.syncclipboard.bridge.BridgeKeys
 import io.github.erenche.syncclipboard.bridge.BridgeSecurity
 import io.github.erenche.syncclipboard.bridge.SyncClipboardBridge
-import io.github.erenche.syncclipboard.common.Prefs
+import io.github.erenche.syncclipboard.app.runtimeServer
 import io.github.erenche.syncclipboard.common.model.ClipboardContentType
 import io.github.erenche.syncclipboard.common.model.HistoryItem
 import io.github.erenche.syncclipboard.common.model.ServerType
@@ -149,6 +149,8 @@ fun HistoryScreen(
     val activity = context as? Activity
     val scope = rememberCoroutineScope()
 
+    var pageOwner by remember { mutableStateOf<String?>(null) }
+    var pageRequest by remember { mutableIntStateOf(0) }
     var items by remember { mutableStateOf<List<HistoryItem>>(emptyList()) }
     var totalCount by remember { mutableStateOf(0) }
     var loading by remember { mutableStateOf(true) }
@@ -199,6 +201,7 @@ fun HistoryScreen(
     // ─── 数据加载（服务端分页）────────────────────────────────────
 
     suspend fun loadHistoryPage(page: Int = currentPage) {
+        val request = ++pageRequest
         try {
             val offset = (page - 1) * pageSize
             val payload = Bundle().apply {
@@ -212,10 +215,23 @@ fun HistoryScreen(
                 .key(BridgeKeys.GET_HISTORY_PAGED)
                 .payload(payload)
                 .await(timeout = 10000)
+            if (request != pageRequest) return
+            val owner = bundle.getString("serverKey")
+            if (owner != pageOwner) {
+                selectedIds = emptySet()
+                expandedImage = null
+                showHistoryMenu = false
+                pageOwner = owner
+                if (page != 1) {
+                    items = emptyList()
+                    currentPage = 1
+                    return loadHistoryPage(1)
+                }
+            }
             val json = bundle.getString("items")
             items = if (!json.isNullOrBlank()) {
                 Json { ignoreUnknownKeys = true }
-                    .decodeFromString(ListSerializer(HistoryItem.serializer()), json)
+                    .decodeFromString(ListSerializer(HistoryItem.serializer()), json).map { it.copy(sourceServer = owner) }
             } else {
                 emptyList()
             }
@@ -230,18 +246,14 @@ fun HistoryScreen(
 
     fun refreshFromServer() {
         // WebDAV/S3 模式不支持从服务器获取剪贴板历史，仅刷新本地数据
-        val config = Prefs.loadConfig(context)
-        val activeServer = config.activeServerIndex.let { idx ->
-            if (idx in config.servers.indices) config.servers[idx] else null
-        }
-        if (activeServer?.type != ServerType.syncclipboard) {
-            refreshing = true
-            scope.launch { loadHistoryPage(currentPage) }
-            return
-        }
         refreshing = true
         scope.launch {
             try {
+                val config = context.runtimeServer(pageOwner)
+                if (config?.servers?.getOrNull(config.activeServerIndex)?.type != ServerType.syncclipboard) {
+                    loadHistoryPage()
+                    return@launch
+                }
                 val result = SyncClipboardBridge.with(context)
                     .to("com.android.systemui")
                     .key(BridgeKeys.FORCE_SYNC_HISTORY)
@@ -270,8 +282,9 @@ fun HistoryScreen(
 
     /** 删除单条记录（同步到 SystemUI + 本地列表移除）。 */
     fun deleteItem(id: String) {
+        val owner = pageOwner
         scope.launch {
-            val payload = Bundle().apply { putString("id", id) }
+            val payload = Bundle().apply { putString("serverKey", owner); putString("id", id) }
             SyncClipboardBridge.with(context)
                 .to("com.android.systemui")
                 .key(BridgeKeys.DELETE_HISTORY_ITEM)
@@ -279,14 +292,15 @@ fun HistoryScreen(
                 .send()
         }
         items = items.filterNot { it.id == id }
-        HistoryActivity.previewCache.remove(id)
+        HistoryActivity.previewCache.remove("$owner:$id")
     }
 
     /** 切换收藏状态（同步到 SystemUI 触发即时 PATCH + 本地列表乐观更新）。 */
     fun toggleStarItem(id: String) {
+        val owner = pageOwner
         scope.launch {
             val payload = Bundle().apply {
-                putString("id", id)
+                putString("serverKey", owner); putString("id", id)
                 putString("action", "toggleStar")
             }
             SyncClipboardBridge.with(context)
@@ -301,11 +315,12 @@ fun HistoryScreen(
 
     /** 批量删除选中的记录。 */
     fun deleteSelected() {
+        val owner = pageOwner
         val ids = selectedIds
         if (ids.isEmpty()) return
         scope.launch {
             ids.forEach { id ->
-                val payload = Bundle().apply { putString("id", id) }
+                val payload = Bundle().apply { putString("serverKey", owner); putString("id", id) }
                 SyncClipboardBridge.with(context)
                     .to("com.android.systemui")
                     .key(BridgeKeys.DELETE_HISTORY_ITEM)
@@ -314,7 +329,7 @@ fun HistoryScreen(
             }
         }
         items = items.filterNot { it.id in ids }
-        ids.forEach { HistoryActivity.previewCache.remove(it) }
+        ids.forEach { HistoryActivity.previewCache.remove("$owner:$it") }
         selectedIds = emptySet()
     }
 
@@ -587,10 +602,12 @@ fun HistoryScreen(
                                                     Intent(context, TransferActivity::class.java)
                                                 )
                                                 1 -> {
+                                                    val owner = pageOwner
                                                     scope.launch {
                                                         SyncClipboardBridge.with(context)
                                                             .to("com.android.systemui")
                                                             .key(BridgeKeys.CLEAR_HISTORY)
+                                                            .payload(Bundle().apply { putString("serverKey", owner) })
                                                             .send()
                                                         items = emptyList()
                                                         Toast.makeText(context, R.string.history_cleared, Toast.LENGTH_SHORT).show()
@@ -704,7 +721,7 @@ fun HistoryScreen(
                         }
                     }
 
-                    items(items, key = { it.id }) { historyItem ->
+                    items(items, key = { "${it.sourceServer}:${it.id}" }) { historyItem ->
                         SwipeableHistoryCard(
                             item = historyItem,
                             context = context,
@@ -996,7 +1013,7 @@ private fun HistoryItemRow(
 
     // 图片预览
     var previewFile by remember(item.id) {
-        mutableStateOf(HistoryActivity.previewCache[item.id])
+        mutableStateOf(HistoryActivity.previewCache["${item.sourceServer}:${item.id}"])
     }
     var previewLoading by remember(item.id) { mutableStateOf(false) }
 
@@ -1007,19 +1024,19 @@ private fun HistoryItemRow(
             previewLoading = true
             try {
                 val safeName = item.dataName ?: "img_${item.id}"
-                val destFile = File(context.cacheDir, "hist_${item.id}_$safeName")
+                val destFile = File(context.cacheDir, "hist_${item.sourceServer}_${item.id}_$safeName")
                 // 优先复用磁盘缓存（app 重启后内存缓存失效）
                 val cached = withContext(Dispatchers.IO) {
                     destFile.takeIf { it.exists() && it.length() > 0 }
                 }
                 if (cached != null) {
-                    HistoryActivity.previewCache[item.id] = cached
+                    HistoryActivity.previewCache["${item.sourceServer}:${item.id}"] = cached
                     previewFile = cached
                 } else {
-                    val config = Prefs.loadConfig(context)
+                    val config = context.runtimeServer(item.sourceServer) ?: return@LaunchedEffect
                     val downloaded = downloadHistoryFile(context, config, item, destFile)
                     if (downloaded != null) {
-                        HistoryActivity.previewCache[item.id] = downloaded
+                        HistoryActivity.previewCache["${item.sourceServer}:${item.id}"] = downloaded
                         previewFile = downloaded
                     }
                 }

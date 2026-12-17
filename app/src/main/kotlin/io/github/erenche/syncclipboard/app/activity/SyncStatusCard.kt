@@ -27,6 +27,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 internal fun SyncPhase.label() = when (this) {
+    SyncPhase.ROUTE_PAUSED -> R.string.route_paused
     SyncPhase.STOPPED -> R.string.sync_status_stopped
     SyncPhase.DISABLED -> R.string.diag_disabled
     SyncPhase.UNCONFIGURED -> R.string.diag_unconfigured
@@ -55,7 +56,7 @@ private fun Context.failure(code: String) = when (code) {
 internal fun SyncOverview.details(context: Context): List<Pair<String, String>> = with(context) {
     val time = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss").withZone(ZoneId.systemDefault())
     fun stamp(ms: Long) = if (ms > 0) time.format(Instant.ofEpochMilli(ms)) else "—"
-    val paused = phase in setOf(SyncPhase.MOBILE, SyncPhase.SCREEN, SyncPhase.BATTERY, SyncPhase.DISABLED)
+    val paused = phase in setOf(SyncPhase.ROUTE_PAUSED, SyncPhase.MOBILE, SyncPhase.SCREEN, SyncPhase.BATTERY, SyncPhase.DISABLED)
     fun connection(active: Boolean) = getString(when {
         paused -> R.string.diag_server_idle
         active && online -> R.string.diag_ok
@@ -104,7 +105,7 @@ internal fun StatusCard(viewModel: MainViewModel) {
         SyncPhase.POLLING, SyncPhase.PUSH -> Color(0xFF249B70)
         SyncPhase.FAILED, SyncPhase.AUTH, SyncPhase.ROOT_MISSING -> colors.error
         SyncPhase.STOPPED, SyncPhase.DISABLED, SyncPhase.UNCONFIGURED, null -> colors.onSurface.copy(alpha = .5f)
-        SyncPhase.SCREEN, SyncPhase.BATTERY, SyncPhase.MOBILE -> Color(0xFFED8734)
+        SyncPhase.ROUTE_PAUSED, SyncPhase.SCREEN, SyncPhase.BATTERY, SyncPhase.MOBILE -> Color(0xFFED8734)
         else -> Color(0xFFE6B035)
     }
     Card(modifier = Modifier.padding(horizontal = 16.dp).fillMaxWidth()) {
@@ -127,6 +128,14 @@ internal fun StatusCard(viewModel: MainViewModel) {
             Text(listOf("LSPosed $module", mode).filter { it.isNotEmpty() }.joinToString("   ·   "),
                 color = colors.onSurface.copy(alpha = .7f), fontSize = 13.sp)
             if (data != null) {
+                data.route?.let { status ->
+                    val (saved, revision) = remember(data.revision) {
+                        io.github.erenche.syncclipboard.common.Prefs.configSnapshot(context)
+                    }
+                    Text(if (revision == data.revision) context.routeDescription(saved, status)
+                        else stringResource(R.string.route_unavailable),
+                        modifier = Modifier.padding(top = 6.dp), color = colors.primary, fontSize = 14.sp)
+                }
                 val issues = listOfNotNull(
                     data.error?.takeIf { phase == SyncPhase.RETRYING || phase == SyncPhase.FAILED }?.let { context.failure(it) },
                     data.uploadError?.let { stringResource(R.string.diag_upload_error) + " · " + context.failure(it) },

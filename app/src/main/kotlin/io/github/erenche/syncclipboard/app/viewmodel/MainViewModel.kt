@@ -13,6 +13,7 @@ import androidx.lifecycle.viewModelScope
 import io.github.erenche.syncclipboard.common.model.SyncOverview
 import io.github.erenche.syncclipboard.app.SyncClipboardApp
 import io.github.erenche.syncclipboard.app.net.ServerApi
+import io.github.erenche.syncclipboard.app.runtimeServer
 import io.github.erenche.syncclipboard.bridge.BridgeKeys
 import io.github.erenche.syncclipboard.bridge.BridgeSecurity
 import io.github.erenche.syncclipboard.bridge.SyncClipboardBridge
@@ -186,7 +187,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      *  回包非空时立即应用（含引擎缓存的最新 profile，即使 fetch/广播链路异常也能刷新预览），
      *  fetch 完成后由 EVENT_CLIPBOARD_CHANGED 广播（refreshRemoteContentCache）再次刷新。
      *  连续下拉（间隔 <1.5s）只读缓存不重复触发引擎 force fetch，避免 fetch 排队积压。 */
+    private var previewRequest = 0L
+    private var previewOwner: String? = null
+
     fun refreshRemoteContent() {
+        val request = ++previewRequest
         _isLoadingRemote.value = true
         val now = System.currentTimeMillis()
         val forceFetch = now - lastForceFetchAt > 1500
@@ -200,7 +205,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     .payload(payload)
                     .await(timeout = 5000)
                 if (!bundle.isEmpty) {
-                    applyRemoteBundle(bundle)
+                    if (request == previewRequest) applyRemoteBundle(bundle)
                 }
             } catch (_: Exception) {
             } finally {
@@ -218,6 +223,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      *  供 EVENT_CLIPBOARD_CHANGED 广播调用：fetch 已完成，读取最新缓存并停止转圈。
      *  超时/空回包时保留现有 UI（不清空），仅停止转圈。 */
     fun refreshRemoteContentCache() {
+        val request = ++previewRequest
         viewModelScope.launch {
             try {
                 val bundle = SyncClipboardBridge.with(app)
@@ -228,7 +234,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     Logger.warn("MainViewModel", "refreshRemoteContentCache: empty reply (timeout/engine not ready), keep current UI")
                     return@launch
                 }
-                applyRemoteBundle(bundle)
+                if (request == previewRequest) applyRemoteBundle(bundle)
             } catch (_: Exception) {
             } finally {
                 // fetch 完成，停止转圈
@@ -238,6 +244,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun applyRemoteBundle(bundle: android.os.Bundle) {
+        val owner = bundle.getString("serverKey")
+        if (owner != previewOwner) clearDownloadedState()
+        previewOwner = owner
         val profileJson = bundle.getString("profile")
         val profile = profileJson?.let {
             Json.decodeFromString(ProfileDto.serializer(), it)
@@ -254,8 +263,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         clearDownloadedState()
         val engineReady = !bundle.getString("filePath").isNullOrBlank()
         previewJob = viewModelScope.launch {
-            val file = withContext(Dispatchers.IO) { downloadRemoteFile(profile, engineReady) }
-            if (file != null && _remoteProfile.value == profile) {
+            val file = withContext(Dispatchers.IO) { downloadRemoteFile(profile, engineReady, owner) }
+            if (file != null && previewOwner == owner && _remoteProfile.value == profile) {
                 _downloadedFile.value = file
                 downloadedHash = profile.hash
             }
@@ -264,9 +273,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 通过 ServerApi 下载远程文件到 app cacheDir，按 hash 缓存文件名。
      *  优先从引擎下载目录获取（引擎已下载过则免走网络），未命中再走网络。 */
-    private suspend fun downloadRemoteFile(profile: ProfileDto, engineReady: Boolean): File? {
+    private suspend fun downloadRemoteFile(profile: ProfileDto, engineReady: Boolean, owner: String?): File? {
         return try {
-            val config = io.github.erenche.syncclipboard.common.Prefs.loadConfig(app)
+            val config = app.runtimeServer(owner) ?: return null
             val server = config.servers.getOrNull(config.activeServerIndex)
             if (server == null) {
                 Logger.warn("MainViewModel", "downloadRemoteFile: no active server (servers=${config.servers.size}, activeIdx=${config.activeServerIndex})")
@@ -274,13 +283,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val name = requireNotNull(profile.dataName)
             require(name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name)
-            val key = io.github.erenche.syncclipboard.common.util.HashUtils.sha256("${profile.type}|${profile.hash}|$name")
+            val key = io.github.erenche.syncclipboard.common.util.HashUtils.sha256("$owner|${profile.type}|${profile.hash}|$name")
             val directory = File(app.cacheDir, "clipboard-preview/$key")
             check(directory.isDirectory || directory.mkdirs())
             val destFile = File(directory, name)
             if (profile.hash != null && destFile.isFile && destFile.length() > 0 &&
                 (profile.type == ClipboardContentType.Group || profile.size == null || profile.size == destFile.length())) return destFile
-            if (engineReady && copyEngineDownloadedFile(profile, destFile)) return destFile
+            if (engineReady && copyEngineDownloadedFile(profile, destFile, owner)) return destFile
             // The engine sends a second notification once the verified attachment is available.
             if (config.useRootNetworkModule && config.enableBackgroundDownload && config.enableAutoSync &&
                 (profile.size ?: 0L) <= config.autoDownloadMaxSize) return null
@@ -304,12 +313,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** 通过引擎返回的 FD 流式拷贝已下载文件到 [destFile]，未命中或失败返回 false */
-    private suspend fun copyEngineDownloadedFile(profile: ProfileDto, destFile: File): Boolean {
+    private suspend fun copyEngineDownloadedFile(profile: ProfileDto, destFile: File, owner: String?): Boolean {
         return try {
             val bundle = SyncClipboardBridge.with(app)
                 .to("com.android.systemui")
                 .key(BridgeKeys.GET_DOWNLOADED_FILE)
                 .payload(android.os.Bundle().apply {
+                    putString("serverKey", owner)
                     putString("fileName", profile.dataName)
                     putString("hash", profile.hash)
                 })

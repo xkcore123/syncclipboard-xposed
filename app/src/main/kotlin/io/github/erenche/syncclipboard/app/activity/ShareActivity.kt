@@ -33,7 +33,8 @@ import io.github.erenche.syncclipboard.app.compose.AppToolBarListContainer
 import io.github.erenche.syncclipboard.bridge.BridgeKeys
 import io.github.erenche.syncclipboard.bridge.SyncClipboardBridge
 import io.github.erenche.syncclipboard.common.PackageNames
-import io.github.erenche.syncclipboard.common.Prefs
+import io.github.erenche.syncclipboard.app.runtimeServer
+import io.github.erenche.syncclipboard.common.model.serverStorageKey
 import io.github.erenche.syncclipboard.common.model.ClipboardContent
 import io.github.erenche.syncclipboard.common.model.storageKey
 import io.github.erenche.syncclipboard.common.model.ClipboardContentType
@@ -164,18 +165,29 @@ class ShareActivity : BaseActivity() {
             finishAfterDelay(600)
             return
         }
-        Toast.makeText(this, R.string.share_text_uploading, Toast.LENGTH_SHORT).show()
-        SyncClipboardBridge.with(this)
-            .to(PackageNames.SYSTEM_UI)
-            .key(BridgeKeys.UPLOAD_TEXT)
-            .payload(Bundle().apply { putString("text", text) })
-            .send()
-        finishAfterDelay(800)
+        lifecycleScope.launch {
+            val key = runtimeServer()?.serverStorageKey() ?: return@launch noServer()
+            Toast.makeText(this@ShareActivity, R.string.share_text_uploading, Toast.LENGTH_SHORT).show()
+            SyncClipboardBridge.with(this@ShareActivity)
+                .to(PackageNames.SYSTEM_UI)
+                .key(BridgeKeys.UPLOAD_TEXT)
+                .payload(Bundle().apply {
+                    putString("text", text)
+                    putString("serverKey", key)
+                }).send()
+            finishAfterDelay(800)
+        }
+    }
+
+    private fun noServer() {
+        Toast.makeText(this, R.string.route_unavailable, Toast.LENGTH_SHORT).show()
+        finishAfterDelay(1200)
     }
 
     /** 文件分享：复制到 cacheDir → App 进程直接上传（进度本地驱动，不依赖 SystemUI 存续） */
     private fun handleFileShare(uris: List<Uri>, intentType: String?) {
         lifecycleScope.launch {
+            val config = runtimeServer() ?: return@launch noServer()
             // 清理超过 1 小时的历史残留文件
             withContext(Dispatchers.IO) { cleanupStaleFiles() }
 
@@ -198,11 +210,10 @@ class ShareActivity : BaseActivity() {
                 return@launch
             }
 
-            // 服务器配置（与引擎一致：以 app 侧 prefs 为准）
-            val config = Prefs.loadConfig(this@ShareActivity)
             val server = config.servers.getOrNull(config.activeServerIndex)
             val api = server?.let { runCatching { ClientFactory.createClient(it) }.getOrNull() }
             if (api == null) {
+                prepared.forEach { it.localFile.delete() }
                 Toast.makeText(this@ShareActivity, R.string.share_no_server, Toast.LENGTH_SHORT).show()
                 finishAfterDelay(1200)
                 return@launch
@@ -245,6 +256,7 @@ class ShareActivity : BaseActivity() {
         var error: String? = null
         val ok = try {
             withTimeoutOrNull(UPLOAD_TIMEOUT_MS) {
+                check(runtimeServer(serverKey) != null) { getString(R.string.route_unavailable) }
                 api.putContent(content) { sent, total ->
                     val speed = estimateSpeed(item.transferId, sent)
                     val progress = if (total > 0) (sent.toFloat() / total).coerceIn(0f, 1f) else 0f

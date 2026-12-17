@@ -1,0 +1,23 @@
+<resources>
+    <string name="route_title">按网络自动切换服务器</string>
+    <string name="route_help">每次连接只判断一次。优先匹配 Wi-Fi 名称，再匹配最长网段。手动选择保留到重新连接或修改规则。</string>
+    <string name="route_ssid">Wi-Fi 名称（SSID）</string>
+    <string name="route_cidr">IP 网段（CIDR）</string>
+    <string name="route_wifi">其他 Wi-Fi</string>
+    <string name="route_mobile">移动数据</string>
+    <string name="route_pause">暂停同步</string>
+    <string name="route_paused">网络规则已暂停同步</string>
+    <string name="route_offline">未连接或正在切换网络</string>
+    <string name="route_unknown">无法识别 VPN 底层网络或网络类型不支持</string>
+    <string name="route_hidden">无法读取 Wi-Fi 名称 · 其他 Wi-Fi</string>
+    <string name="route_manual">本次连接已手动选择</string>
+    <string name="route_resume">恢复自动选择</string>
+    <string name="route_missing">服务器已失效，请重新指定</string>
+    <string name="route_unavailable">无法确认当前服务器，请检查网络和模块状态</string>
+    <string name="route_add">添加规则</string>
+    <string name="route_remove">删除规则</string>
+    <string name="route_type">匹配条件</string>
+    <string name="route_server">目标服务器</string>
+    <string name="route_invalid">请填写不重复的 Wi-Fi 名称或有效网段，并选择服务器</string>
+    <string name="route_hint">系统隐藏 Wi-Fi 名称时仍可匹配网段，未命中则按“其他 Wi-Fi”处理。</string>
+</resources>
