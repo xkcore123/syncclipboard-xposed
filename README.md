@@ -50,7 +50,9 @@ gradlew.bat shell:assembleRelease # Windows
 
 > 发布版使用 Android 调试密钥签名（侧载用）；自定义密钥库见 `shell/build.gradle.kts`。
 
-推送到 `main` 或 `root-module` 后，[Build APK](https://github.com/shaklow/syncclipboard-xposed/actions/workflows/build.yml) 会同时生成 APK 和模块 ZIP。手动构建模块请参考[模块构建说明](root-module/README.md)。
+推送到 `main` 或 `root-module` 后，[Build APK](https://github.com/xkcore123/syncclipboard-xposed/actions/workflows/build.yml) 会同时生成 APK 和模块 ZIP。手动构建模块请参考[模块构建说明](root-module/README.md)。
+
+要发布[定制版 APK](https://github.com/xkcore123/syncclipboard-xposed/releases)，在 **Build APK → Run workflow** 选择 `main`，在 `release_tag` 填写 `v1.3.0-r4` 这样的新标签（版本与应用一致，修订号递增），或直接推送同格式的 Git 标签。发布时自动选择 Release，校验四个 APK 的包名、版本和签名。普通分支推送或留空标签只构建。
 
 ## 许可证
 

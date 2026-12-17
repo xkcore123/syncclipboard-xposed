@@ -3,6 +3,7 @@ name: Build APK
 on:
   push:
     branches: [ main, root-module ]
+    tags: ['v*-r*']
   workflow_dispatch:
     inputs:
       build_type:
@@ -14,13 +15,20 @@ on:
           - both
           - debug
           - release
+      release_tag:
+        description: "仅本 fork 的 main 发布，填写 v版本-r序号（如 v1.3.0-r4）；留空只构建"
+        required: false
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   build:
+    if: github.ref_type != 'tag' || github.repository == 'xkcore123/syncclipboard-xposed'
     runs-on: ubuntu-latest
     env:
-      # push 触发时无 input，默认 both
-      BUILD_TYPE: ${{ github.event.inputs.build_type || 'both' }}
+      BUILD_TYPE: ${{ (github.ref_type == 'tag' || inputs.release_tag) && 'release' || inputs.build_type || 'both' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -34,10 +42,14 @@ jobs:
       - name: Restore signing keystore
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          PUBLISH: ${{ github.ref_type == 'tag' || inputs.release_tag != '' }}
         run: |
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
             mkdir -p ~/.android
             printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 -d > ~/.android/debug.keystore
+          elif [ "$PUBLISH" = true ]; then
+            echo "::error::发布必须配置 DEBUG_KEYSTORE_BASE64"
+            exit 1
           else
             echo "The build will generate a debug keystore."
           fi
@@ -140,3 +152,72 @@ jobs:
           name: syncclipboard-root-network
           path: root-module/build/syncclipboard-root-network.zip
           if-no-files-found: error
+
+  publish:
+    needs: build
+    if: >-
+      github.repository == 'xkcore123/syncclipboard-xposed' &&
+      ((github.event_name == 'push' && github.ref_type == 'tag') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != ''))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.release_tag || github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: syncclipboard-xposed-apks-release
+          path: apks
+
+      - name: Verify release APKs and signing certificate
+        shell: bash
+        run: |
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-r[1-9][0-9]*$ ]] || {
+            echo "::error::发布标签格式应为 v版本-r序号，例如 v1.3.0-r4"
+            exit 1
+          }
+          version="${BASH_REMATCH[1]}"
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner -printf '%h\n' | sort -V | tail -1)
+          # 与定制版 r4 保持覆盖安装兼容，仅固定公开证书指纹。
+          cert=c8c3449f47590529e146167af782b23b08390d4ad8969927da780f5fb983a5a1
+          mkdir dist
+          for abi in arm64-v8a armeabi-v7a x86_64 universal; do
+            apk="apks/syncclipboard-xposed-$abi-release.apk"
+            "$tools/apksigner" verify --print-certs "$apk" > signer.txt
+            grep -Fx "Signer #1 certificate SHA-256 digest: $cert" signer.txt || {
+              echo "::error::$abi 签名与定制版不符，停止发布"
+              exit 1
+            }
+            "$tools/aapt" dump badging "$apk" > manifest.txt
+            grep -F "package: name='io.github.erenche.syncclipboard'" manifest.txt | grep -F "versionName='$version'"
+            mv "$apk" "dist/syncclipboard-xposed-$TAG-$abi.apk"
+          done
+
+      - name: Publish to this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            target=(--verify-tag)
+          else
+            refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+            if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
+              echo "::error::标签已存在，手动发布请使用新序号"
+              exit 1
+            fi
+            target=(--target "$GITHUB_SHA")
+          fi
+          cat > notes.md <<EOF
+          由 [GitHub Actions]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) 从提交 $GITHUB_SHA 云端构建并验签。
+
+          - **arm64-v8a**：主流 64 位安卓手机
+          - **armeabi-v7a**：32 位 ARM 设备
+          - **x86_64**：64 位 x86 模拟器或设备
+          - **universal**：包含以上三种架构
+
+          定制版使用本仓库的固定调试证书签名，供侧载。修订号以发布标签为准。
+          EOF
+          gh release create "$TAG" dist/*.apk --repo "$GITHUB_REPOSITORY" "${target[@]}" \
+            --title "SyncClipboard Xposed 定制版 $TAG" --notes-file notes.md

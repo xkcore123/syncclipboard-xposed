@@ -48,7 +48,9 @@ gradlew.bat shell:assembleRelease # Windows
 
 > Release builds are signed with the standard Android debug key (for sideloading); use a custom keystore by editing `shell/build.gradle.kts`.
 
-[Build APK](https://github.com/shaklow/syncclipboard-xposed/actions/workflows/build.yml) publishes APKs and the module ZIP for pushes to `main` and `root-module`. See the [module build instructions](root-module/README.md).
+[Build APK](https://github.com/xkcore123/syncclipboard-xposed/actions/workflows/build.yml) publishes APKs and the module ZIP for pushes to `main` and `root-module`. See the [module build instructions](root-module/README.md).
+
+To publish [fork APKs](https://github.com/xkcore123/syncclipboard-xposed/releases), select `main` in **Build APK → Run workflow** and set `release_tag` to a fresh tag such as `v1.3.0-r4` (app version and increasing revision), or push a matching Git tag. Publishing selects Release and verifies the package, version and signature of all four APKs. Branch pushes and manual runs with an empty tag only build artifacts.
 
 ## License
 
