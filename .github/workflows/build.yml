@@ -184,8 +184,10 @@ jobs:
           mkdir dist
           for abi in arm64-v8a armeabi-v7a x86_64 universal; do
             apk="apks/syncclipboard-xposed-$abi-release.apk"
-            "$tools/apksigner" verify --print-certs "$apk" > signer.txt
-            grep -Fx "Signer #1 certificate SHA-256 digest: $cert" signer.txt || {
+            "$tools/apksigner" verify --print-certs-pem "$apk" > signer.pem
+            fingerprint=$(openssl x509 -in signer.pem -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')
+            echo "$abi certificate SHA-256: $fingerprint"
+            [[ $(grep -c 'BEGIN CERTIFICATE' signer.pem) == 1 && "$fingerprint" == "$cert" ]] || {
               echo "::error::$abi 签名与定制版不符，停止发布"
               exit 1
             }
